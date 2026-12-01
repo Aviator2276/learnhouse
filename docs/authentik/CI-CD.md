@@ -208,6 +208,8 @@ new files.
 | `apps/web/app/orgs/[orgslug]/(withmenu)/layout.tsx` | live-now banner, email notification dialog |
 | `apps/web/components/Security/HeaderProfileBox.tsx`, `apps/web/components/Objects/Menus/MobileNav.tsx` | "Email notifications" entry in the profile menu |
 | `apps/web/app/orgs/[orgslug]/(withmenu)/course/[courseuuid]/course.tsx` | course page live-classes box |
+| `apps/api/src/services/courses/activities/assignments.py` | grading never replaces a learner's code (calls `code_submission_guard.py`) |
+| `apps/web/app/orgs/[orgslug]/dash/assignments/[assignmentuuid]/_components/TaskEditor/Subs/TaskTypes/TaskCodeObject.tsx` | code grading shows, grades and keeps the learner's saved code |
 | `docker/nginx.conf` | internal upstreams use `127.0.0.1` instead of `localhost` (POSTs failed with 502 on IPv6-enabled Docker hosts); re-applied automatically after every sync |
 
 Fork-only files: `apps/api/src/services/auth/authentik/`,
@@ -230,7 +232,10 @@ for live classes `apps/api/src/services/plugnmeet/`,
 `apps/web/components/EmailNotifications/`, `apps/web/services/notifications/`,
 `apps/web/app/orgs/[orgslug]/(withmenu)/email-notifications/`,
 `apps/web/app/orgs/[orgslug]/dash/email-notifications/`,
-`apps/web/tests/email-notifications.test.mjs`; and `.fork/`, `.github/`,
+`apps/web/tests/email-notifications.test.mjs`; for code grading
+`apps/api/src/services/courses/activities/code_submission_guard.py`,
+`apps/api/migrations/versions/cs01a2b3c4d5_*`,
+`apps/api/src/tests/services/test_code_submission_guard.py`; and `.fork/`, `.github/`,
 `deploy/`, `docs/`.
 
 ### Database migrations

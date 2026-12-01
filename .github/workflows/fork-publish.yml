@@ -68,8 +68,9 @@ jobs:
           # a cached copy would keep Alpine packages (nginx, openssl...) from
           # whenever the cache was made. The weekly and manual runs rebuild
           # everything from fresh base images.
-          no-cache-filters: runner,frontend-runner
+          # Docker refuses both at once, so the full rebuild replaces the filter.
           no-cache: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+          no-cache-filters: ${{ (github.event_name != 'schedule' && github.event_name != 'workflow_dispatch') && 'runner,frontend-runner' || '' }}
           pull: true
           cache-from: type=gha,scope=amd64
           cache-to: type=gha,mode=max,scope=amd64

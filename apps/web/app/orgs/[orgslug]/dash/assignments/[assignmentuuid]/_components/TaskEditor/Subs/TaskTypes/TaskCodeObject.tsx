@@ -302,9 +302,10 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
         setAssignmentTaskOutsideProvider(res.data)
         const c = res.data.contents
         if (c) {
+          // Fork: only the learner's submission sets the editor here. Setting
+          // starter code raced the submission load, and whichever finished last
+          // won, so graders often saw (and auto-graded) the starter code.
           setContents(normalizeCodeContents(c))
-          setCode(c.starter_code ?? '')
-          setInitialCode(c.starter_code ?? '')
         }
       }
     }
@@ -574,7 +575,7 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
       accessToken: access_token,
       username: session?.data?.user?.username,
       assignmentTaskSubmissionUUID: userSubmissions.assignment_task_submission_uuid,
-      taskSubmissionPayload: userSubmissions,
+      taskSubmissionPayload: userSubmissions.task_submission, // Fork: the answer, not the whole record
       onSuccess: () => { getAssignmentTaskSubmissionFromIdentifiedUserUI(); onGraded?.(); },
     })
   }
@@ -582,6 +583,10 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
   // --- GRADE (grading view) ---
   async function gradeFC() {
     if (!assignmentTaskUUID || !userSubmissions) return
+    // Fork: grade exactly what the learner saved, never the editor state.
+    const learnerAnswer = userSubmissions.task_submission ?? {}
+    const learnerCode: string = learnerAnswer.source_code ?? ''
+    const learnerLanguage: number = learnerAnswer.language_id ?? contents.language_id
     setIsRunning(true)
     try {
       const resp = await fetch(`${getAPIUrl()}code/execute-batch`, {
@@ -595,8 +600,8 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
           // this view is instructor-only and its contents are NOT stripped, so
           // stdin/expectedStdout are present. Do not filter here.
           activity_uuid: assignment?.activity_object?.activity_uuid,
-          language_id: contents.language_id,
-          source_code: code,
+          language_id: learnerLanguage,
+          source_code: learnerCode,
           test_cases: contents.test_cases.map((tc) => ({
             id: tc.id,
             label: tc.label,
@@ -639,8 +644,8 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
       const values = {
         assignment_task_submission_uuid: userSubmissions.assignment_task_submission_uuid,
         task_submission: {
-          source_code: code,
-          language_id: contents.language_id,
+          source_code: learnerCode,
+          language_id: learnerLanguage,
           results: gradeResults,
         },
         grade: finalGrade,

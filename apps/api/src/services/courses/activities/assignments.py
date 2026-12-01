@@ -63,6 +63,10 @@ from src.security.rbac import (
 )
 from src.services.ai.rag.queue import index_activity
 from src.services.courses.activities.access import verify_activity_reader_access
+from src.services.courses.activities.code_submission_guard import (  # Fork: keep learners' code when grading
+    guard_task_submission,
+    unwrap_task_submission,
+)
 from src.services.courses.activities.uploads.sub_file import upload_submission_file
 from src.services.courses.activities.uploads.tasks_ref_files import (
     upload_reference_file,
@@ -764,7 +768,7 @@ async def _grade_code_task_async(task, task_submission):
         return 0
 
     contents = task.contents or {}
-    submission_data = task_submission.task_submission or {}
+    submission_data = unwrap_task_submission(task_submission.task_submission) or {}  # Fork
     source_code = submission_data.get("source_code", "") or ""
     if not source_code.strip():
         # Student hasn't written any code yet → zero, consistent with other types
@@ -877,7 +881,7 @@ async def _server_verified_task_grade(task, task_submission):
         return 0
 
     contents = task.contents or {}
-    submission_data = task_submission.task_submission or {}
+    submission_data = unwrap_task_submission(task_submission.task_submission) or {}  # Fork
     task_max = int(task.max_grade_value or 0)
 
     if task.assignment_type == AssignmentTaskTypeEnum.SHORT_ANSWER:
@@ -2456,6 +2460,16 @@ async def handle_assignment_task_submission(
                 detail="You can only update your own submissions"
             )
 
+        # Fork: a grade never replaces the learner's code, and a submission
+        # record sent as the answer is unwrapped (code_submission_guard.py).
+        if assignment_task_submission_object.task_submission is not None:
+            assignment_task_submission_object.task_submission = guard_task_submission(
+                assignment_task.assignment_type,
+                assignment_task_submission.task_submission,
+                assignment_task_submission_object.task_submission,
+                grading_someone_else=assignment_task_submission.user_id != submitter.id,
+            )
+
         # Update only the fields that were passed in
         for var, value in vars(assignment_task_submission_object).items():
             if value is not None and var in _ASSIGNMENT_TASK_SUBMISSION_MUTABLE_FIELDS:
@@ -2476,7 +2490,7 @@ async def handle_assignment_task_submission(
 
         assignment_task_submission = AssignmentTaskSubmission(
             assignment_task_submission_uuid=assignment_task_submission_uuid or f"assignmenttasksubmission_{uuid4()}",
-            task_submission=model_data["task_submission"],
+            task_submission=unwrap_task_submission(model_data["task_submission"]),  # Fork
             # Safe to hardcode: this branch is now reachable only on the learner
             # save-progress path (instructors without a target uuid are rejected
             # above), and learner writes never carry a grade.

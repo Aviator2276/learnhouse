@@ -10,7 +10,7 @@ import { PlanLevel, planMeetsRequirement } from '../../services/plans/plans'
 
 export type GateReason = 'plan' | 'disabled'
 
-/** Who turned an available feature off: the org itself, or the platform (superadmin). */
+/** Who turned an available feature off: the org itself, or the platform (backoffice). */
 export type DisabledBy = 'org' | 'platform'
 
 export interface ResolvedFeaturePayload {
@@ -22,6 +22,13 @@ export interface ResolvedFeaturePayload {
   /** Cheapest plan that includes the feature, when it is not available. */
   upgrade_plan?: string | null
   disabled_by?: DisabledBy | null
+  /**
+   * SaaS only: the feature is available through a staff grant, not the plan.
+   * `available` already counts the grant, so gating needs nothing extra;
+   * required_plan still names the nominal tier, which no gate shows once
+   * the feature is available.
+   */
+  granted?: boolean
 }
 
 export interface GateReasonInput {

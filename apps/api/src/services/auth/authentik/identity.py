@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import secrets
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Optional
 
@@ -30,6 +31,7 @@ from sqlmodel import func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.db.organizations import Organization
+from src.db.org_invitations import OrgInvitation
 from src.db.roles import Role, RoleTypeEnum
 from src.db.user_identities import UserExternalIdentity
 from src.db.user_organizations import UserOrganization
@@ -214,12 +216,14 @@ async def is_member(db: AsyncSession, user_id: int, org_id: int) -> bool:
     ).scalars().first() is not None
 
 
+@dataclass
 class OrgAdmission:
     """Outcome of the org join gate."""
 
-    def __init__(self, usergroup_id: Optional[int] = None, consume_invite_key: Optional[str] = None):
-        self.usergroup_id = usergroup_id
-        self.consume_invite_key = consume_invite_key
+    usergroup_id: Optional[int] = None
+    consume_invite_key: Optional[str] = None
+    invitation: Optional[OrgInvitation] = None
+    code_data: Optional[dict] = None
 
 
 async def admit_to_org(
@@ -227,30 +231,48 @@ async def admit_to_org(
     db: AsyncSession,
     settings: AuthentikSettings,
     org: Organization,
-    email: str,
+    email: Optional[str],
     existing_user: Optional[User],
     invite_code: Optional[str],
 ) -> OrgAdmission:
     """Mirror of the Google path's org gate. Raises 403 when the verified
     identity may not join ``org``."""
     from src.services.orgs.invites import get_invite_code
+    from src.services.orgs.invitations.apply import (
+        claim_code_for_join,
+        find_pending_invitation,
+    )
     from src.services.orgs.orgs import get_org_join_mechanism
 
     mechanism = await get_org_join_mechanism(request, org.id, AnonymousUser(), db)
-    if mechanism != "inviteOnly":
-        return OrgAdmission()
     if existing_user is not None and await is_member(db, existing_user.id, org.id):
         return OrgAdmission()
-    if settings.bypass_invite:
-        return OrgAdmission()
+
+    # An identity linked by subject can change its IdP address. Only accept
+    # mail for an address verified now and matching the LearnHouse account.
+    if email and (existing_user is None or existing_user.email.lower() == email):
+        invitation = await find_pending_invitation(db, email, org.id)
+        if invitation is not None:
+            return OrgAdmission(invitation=invitation)
+    else:
+        email = None
 
     if invite_code:
         try:
-            code_data = await get_invite_code(request, org.id, invite_code, AnonymousUser(), db)
+            code_data = await get_invite_code(
+                request, org.id, invite_code, AnonymousUser(), db
+            )
         except HTTPException:
             code_data = None
         if code_data:
+            if await claim_code_for_join(db, code_data):
+                return OrgAdmission(code_data=code_data)
             return OrgAdmission(usergroup_id=code_data.get("usergroup_id"))
+
+    if mechanism != "inviteOnly" or settings.bypass_invite:
+        return OrgAdmission()
+    if not email:
+        raise _forbidden("You need an invite to join this organization")
 
     from src.core.redis import get_redis_client
 
@@ -262,13 +284,14 @@ async def admit_to_org(
         )
     key = f"invited_user:{email}:org:{org.org_uuid}"
     try:
-        found = r.get(key)
+        raw = r.get(key)
+        found = json.loads(raw) if raw else None
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Could not verify your invitation right now, please try again.",
         ) from exc
-    if found:
+    if isinstance(found, dict) and found.get("pending", True):
         return OrgAdmission(consume_invite_key=key)
     raise _forbidden("You need an invite to join this organization")
 

@@ -36,7 +36,7 @@ export default function AuthentikCallbackPage() {
         if (data.mfa_required && data.mfa_token) {
           const mfaParams = new URLSearchParams({ mfa_token: data.mfa_token })
           if (next !== '/') mfaParams.set('redirect_to', next)
-          router.push(`/auth/login?${mfaParams.toString()}`)
+          router.replace(`/login?${mfaParams.toString()}`)
           return
         }
         if (!data.tokens?.access_token) throw new Error('Unexpected response from the server.')

@@ -3,6 +3,7 @@ import os
 import random
 from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import urlparse
 from fastapi import Depends, HTTPException, Request
 import httpx
 from sqlmodel import select, func
@@ -10,7 +11,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.core.events.database import get_db_session
 from src.db.users import User, UserCreate, UserRead
 from src.security.auth import get_current_user
-from src.services.users.users import create_user, create_user_without_org
+from src.services.users.users import (
+    create_user,
+    create_user_without_org,
+    inbox_unproven,
+)
 from src.services.security.rate_limiting import get_client_ip
 from src.services.security.account_lockout import update_login_info
 from src.services.audit.audit import record_audit_event
@@ -121,6 +126,48 @@ async def get_google_user_info(access_token: str):
     return response.json()
 
 
+_GOOGLE_AVATAR_DOMAINS = ("googleusercontent.com", "ggpht.com")
+
+
+def _picture_host(url: str) -> Optional[str]:
+    """Malformed profile metadata must never prevent a sign-in."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or parsed.username is not None:
+            return None
+        # Accessing port validates its syntax and range.
+        _ = parsed.port
+        return parsed.hostname
+    except ValueError:
+        return None
+
+
+def _clean_google_picture_url(raw_url: object) -> str:
+    """Return a trimmed HTTP(S) Google profile photo URL, or ``""``."""
+    if not isinstance(raw_url, str):
+        return ""
+    candidate = raw_url.strip()
+    return candidate if _picture_host(candidate) else ""
+
+
+def _should_refresh_google_avatar(stored_avatar: Optional[str]) -> bool:
+    """Whether a Google sign-in may replace the stored ``avatar_image``.
+
+    Google hands out the profile photo as a signed ``googleusercontent.com``
+    (or legacy ``ggpht.com``) URL that expires, so the URL stored at signup
+    eventually 404s. Sign-in refreshes it, and also fills an account that has
+    no avatar yet. A locally uploaded avatar is a bare filename and any other
+    URL was set deliberately, so both are left alone.
+    """
+    if not stored_avatar or not stored_avatar.strip():
+        return True
+    host = _picture_host(stored_avatar.strip()) or ""
+    return any(
+        host == domain or host.endswith(f".{domain}")
+        for domain in _GOOGLE_AVATAR_DOMAINS
+    )
+
+
 async def _drop_unverified_sso_links(user_id: int, db_session: AsyncSession) -> None:
     """Detach identity-provider links made before the owner proved the inbox.
 
@@ -136,6 +183,66 @@ async def _drop_unverified_sso_links(user_id: int, db_session: AsyncSession) -> 
         await hooks.revoke_unverified_sso_links(user_id, db_session)
 
 
+async def claim_account_on_inbox_proof(
+    user: User,
+    db_session: AsyncSession,
+    *,
+    drop_admin_set_password: bool = True,
+    pending_changes: bool = False,
+) -> None:
+    """Run when a sign-in proves the caller controls the account's inbox
+    (Google, an emailed magic link).
+
+    Pre-hijack guard: a password set by someone who never proved control of
+    this inbox (an unverified or self-hosted signup, or one an org admin chose
+    through the admin API and the owner never changed) must not survive the
+    real owner signing in. Drop it and end any session it opened; the owner can
+    set a password via reset. SSO links made while the account was unclaimed
+    go too. ``drop_admin_set_password`` also drops a password an org admin
+    chose through the admin API that the owner never changed.
+    ``pending_changes`` commits the caller's own edits to ``user`` in the same
+    write.
+    """
+    untrusted_account = not user.email_verified or inbox_unproven(user)
+    untrusted_password = bool(user.password) and (
+        untrusted_account
+        or (
+            drop_admin_set_password
+            and user.signup_method == "admin_api"
+            and user.password_changed_at is None
+        )
+    )
+    if not (untrusted_account or untrusted_password):
+        if pending_changes:
+            db_session.add(user)
+            await db_session.commit()
+            await db_session.refresh(user)
+        return
+
+    if untrusted_password:
+        user.password = ""
+        # Whole seconds: the session minted right after this carries an
+        # integer ``iat`` and must not count as issued before the change.
+        user.password_changed_at = datetime.now(timezone.utc).replace(
+            tzinfo=None, microsecond=0
+        )
+    if untrusted_account:
+        user.email_verified = True
+        user.email_verified_at = datetime.now(timezone.utc).isoformat()
+
+    db_session.add(user)
+    await db_session.commit()
+    await db_session.refresh(user)
+
+    if user.id is None:
+        return
+    if untrusted_password:
+        from src.security.auth import revoke_user_sessions_before
+
+        revoke_user_sessions_before(user.id)
+    await _drop_unverified_sso_links(user.id, db_session)
+
+
 async def signWithGoogle(
     request: Request,
     access_token: str,
@@ -143,7 +250,13 @@ async def signWithGoogle(
     org_id: Optional[int] = None,
     current_user=Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
+    outcome: Optional[dict] = None,
 ):
+    """``outcome`` (optional) is filled with ``joined``: whether this sign-in
+    made the account a member of ``org_id``. The returned user's email is the
+    address Google verified."""
+    if outcome is not None:
+        outcome["joined"] = False
     # Google
     google_user = await get_google_user_info(access_token)
 
@@ -186,11 +299,11 @@ async def signWithGoogle(
         select(User).where(func.lower(User.email) == user_email)
     )).scalars().first()
 
+    google_picture = _clean_google_picture_url(google_user.get("picture"))
     if not user:
         # Extract user data with safe defaults
         given_name = google_user.get("given_name", "")
         family_name = google_user.get("family_name", "")
-        picture = google_user.get("picture", "")
 
         # Generate username more robustly
         username_parts = []
@@ -223,13 +336,17 @@ async def signWithGoogle(
             password="",
             first_name=given_name,
             last_name=family_name,
-            avatar_image=picture,
+            avatar_image=google_picture,
         )
 
         if org_id is not None:
+            # The caller accepts the address's invitation (or closes it) next.
             user = await create_user(
-                request, db_session, current_user, user_object, org_id, is_oauth=True, signup_provider="google"
+                request, db_session, current_user, user_object, org_id, is_oauth=True, signup_provider="google",
+                keep_invitations=True,
             )
+            if outcome is not None:
+                outcome["joined"] = True
 
             return user
         else:
@@ -239,51 +356,38 @@ async def signWithGoogle(
 
             return user
 
-    # Pre-hijack guard: a password set by someone who never proved control of
-    # this inbox (an unverified signup, or one an org admin chose through the
-    # admin API and the owner never changed) must not survive the real owner
-    # signing in with Google. Drop it and end any session it opened; the
-    # owner keeps Google sign-in and can set a password via reset.
-    needs_update = False
-    # Anything attached to the account before its owner proved the inbox
-    # (here, through Google) was attached by someone who may not be them.
-    untrusted_account = not user.email_verified
-    untrusted_password = bool(user.password) and (
-        not user.email_verified
-        or (user.signup_method == "admin_api" and user.password_changed_at is None)
-    )
-    if untrusted_password:
-        user.password = ""
-        # Whole seconds: the session minted right after this carries an
-        # integer ``iat`` and must not count as issued before the change.
-        user.password_changed_at = datetime.now(timezone.utc).replace(
-            tzinfo=None, microsecond=0
-        )
-        needs_update = True
-
-    # For existing users, ensure email is verified (Google already verified it)
-    if not user.email_verified:
-        user.email_verified = True
-        user.email_verified_at = datetime.now(timezone.utc).isoformat()
-        needs_update = True
-
+    # Grants held for this address until it was proven (EE: CRM rules).
+    newly_verified = not user.email_verified
     # Backfill signup_method for existing users who sign in with Google
+    needs_update = False
     if not user.signup_method:
         user.signup_method = "google"
         needs_update = True
 
-    if needs_update:
-        db_session.add(user)
-        await db_session.commit()
-        await db_session.refresh(user)
+    # Refresh the Google profile photo. It used to be written only when the
+    # account was created, so a signed URL that later expired stayed dead
+    # forever and the UI fell back to the default avatar.
+    avatar_refreshed = False
+    if (
+        google_picture
+        and _should_refresh_google_avatar(user.avatar_image)
+        and user.avatar_image != google_picture
+    ):
+        user.avatar_image = google_picture
+        needs_update = True
+        avatar_refreshed = True
 
-    if untrusted_password and user.id is not None:
-        from src.security.auth import revoke_user_sessions_before
+    await claim_account_on_inbox_proof(user, db_session, pending_changes=needs_update)
 
-        revoke_user_sessions_before(user.id)
+    if avatar_refreshed and user.id is not None:
+        from src.routers.users import _invalidate_session_cache
 
-    if (untrusted_account or untrusted_password) and user.id is not None:
-        await _drop_unverified_sso_links(user.id, db_session)
+        _invalidate_session_cache(user.id)
+
+    if newly_verified and user.id is not None:
+        from src.core.ee_hooks import notify_ee_email_verified
+
+        notify_ee_email_verified(user.id)
 
     # If the caller supplied (and the router validated, via a pending invite)
     # an ``org_id``, an *existing* user signing in with Google must still be
@@ -319,6 +423,8 @@ async def signWithGoogle(
             db_session.add(user_organization)
             await db_session.commit()
             await db_session.refresh(user_organization)
+            if outcome is not None:
+                outcome["joined"] = True
             await increase_feature_usage("members", org_id, db_session)
 
             # /users/session is served from a 10 minute Redis cache keyed on the

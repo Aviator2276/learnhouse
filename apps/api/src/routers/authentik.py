@@ -224,14 +224,20 @@ async def authentik_callback(
     admission = identity.OrgAdmission()
     if org is not None:
         admission = await identity.admit_to_org(
-            request, db_session, settings, org, email or user.email.lower(), user, record.invite_code
+            request, db_session, settings, org, email, user, record.invite_code
         )
 
     if user is None:
         if not settings.auto_provision:
-            raise identity._forbidden("No LearnHouse account exists for this Authentik user.")
+            raise identity._forbidden(
+                "No LearnHouse account exists for this Authentik user."
+            )
         assert email is not None
-        user = await identity.provision_user(request, db_session, claims, email, org.id if org else None)
+        # A personal invitation creates membership together with its grants.
+        join_id = org.id if org and admission.invitation is None else None
+        user = await identity.provision_user(
+            request, db_session, claims, email, join_id
+        )
         await identity.link_identity(db_session, user, issuer, subject, email)
     else:
         if not found_by_link:
@@ -241,10 +247,30 @@ async def authentik_callback(
             newly_linked = True
         else:
             await identity.touch_identity(db_session, issuer, subject)
-        if org is not None:
+        if org is not None and admission.invitation is None:
             await identity.join_org(request, db_session, user, org.id)
 
     if org is not None:
+        from src.services.orgs.invitations.apply import (
+            accept_invitation,
+            apply_invite_code,
+        )
+
+        if admission.invitation is not None:
+            await accept_invitation(
+                request,
+                db_session,
+                user,
+                org,
+                admission.invitation,
+                via="authentik_invite",
+                ownership_proven=True,
+                may_change_role=False,
+            )
+        elif admission.code_data is not None:
+            await apply_invite_code(
+                request, db_session, user, org, admission.code_data, claimed=True
+            )
         await identity.finish_admission(request, db_session, user, admission)
         await identity.sync_org_role(db_session, settings, user, org.id, groups)
 

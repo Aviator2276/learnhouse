@@ -4,6 +4,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { useTranslation } from 'react-i18next'
+import type { TFunction } from 'i18next'
 import toast from 'react-hot-toast'
 import { BookOpen, ChatsCircle, Check, GearSix, SpinnerGap } from '@phosphor-icons/react'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@components/ui/dialog'
@@ -323,7 +324,7 @@ export default function EmailNotificationsDialog({
   )
 }
 
-export function reminderLabel(days: ReminderDays, t: (_key: string, _options?: any) => string): string {
+export function reminderLabel(days: ReminderDays, t: TFunction): string {
   if (days === 7) return t('email_notifications.week_before', { defaultValue: '1 week before' })
   if (days === 1) return t('email_notifications.day_before', { defaultValue: '1 day before' })
   return t('email_notifications.days_before', { defaultValue: '{{count}} days before', count: days })

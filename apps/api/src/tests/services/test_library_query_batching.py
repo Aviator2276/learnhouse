@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from fastapi import HTTPException
 from sqlalchemy import event
 from sqlmodel import select
 
@@ -218,10 +217,26 @@ async def test_org_plan_reuses_the_config_the_request_already_loaded(db, org):
 
 
 @pytest.mark.asyncio
-async def test_org_plan_without_config_is_404(db, org):
-    with pytest.raises(HTTPException) as exc:
-        await get_org_plan(org.id, db)
-    assert exc.value.status_code == 404
+async def test_org_plan_without_config_is_free(db, org):
+    # A missing config row reads as the free plan (logged), not a 404.
+    assert await get_org_plan(org.id, db) == "free"
+
+
+@pytest.mark.asyncio
+async def test_activity_feature_gate_loads_org_config_with_the_activity(db, org, activity, mock_request):
+    from src.security.features_utils.dependencies import require_courses_feature
+
+    db.add(OrganizationConfig(org_id=org.id, config={"config_version": "2.0"}))
+    await db.commit()
+    mock_request.scope["path_params"] = {"activity_uuid": activity.activity_uuid}
+
+    with patch("src.security.features_utils.resolve.resolve_feature", return_value={"enabled": True}):
+        with _statements(db) as statements:
+            assert await require_courses_feature(mock_request, db) is True
+            assert await get_session_org_config(db, org.id) is not None
+
+    assert len(statements) == 1
+    assert "JOIN organizationconfig" in statements[0]
 
 
 @pytest.mark.asyncio

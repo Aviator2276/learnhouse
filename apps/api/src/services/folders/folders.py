@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Optional
+from typing import Any, List, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
@@ -17,7 +17,6 @@ from src.db.folders.folders import (
     FolderUpdateOrder,
 )
 from src.db.folders.folder_content import FolderContent
-from src.db.organization_config import OrganizationConfig
 from src.db.user_organizations import UserOrganization
 from src.db.usergroup_resources import UserGroupResource
 from src.db.usergroup_user import UserGroupUser
@@ -51,11 +50,9 @@ async def _get_folders_sort_mode(db_session: AsyncSession, org_id: int) -> str:
     Stored at config["general"]["folders"]["sort_mode"]. Falls back to the v1
     features.folders location, then to the deterministic default "name_asc".
     """
-    org_config = (
-        await db_session.execute(
-            select(OrganizationConfig).where(OrganizationConfig.org_id == org_id)
-        )
-    ).scalars().first()
+    from src.services.orgs.org_config_lookup import get_session_org_config
+
+    org_config = await get_session_org_config(db_session, org_id)
     if org_config is None:
         return "name_asc"
 
@@ -144,18 +141,24 @@ def _resource_registry():
     from src.db.courses.courses import Course
     from src.db.podcasts.podcasts import Podcast
     from src.db.communities.communities import Community
-    from src.db.boards import Board
-    from src.db.playgrounds import Playground
     from src.db.media.media import Media
+    from src.core.ee_hooks import get_ee_module
 
-    return {
+    registry = {
         "course_": ("courses", Course, "course_uuid"),
         "podcast_": ("podcasts", Podcast, "podcast_uuid"),
         "community_": ("communities", Community, "community_uuid"),
-        "board_": ("boards", Board, "board_uuid"),
-        "playground_": ("playgrounds", Playground, "playground_uuid"),
         "media_": ("media", Media, "media_uuid"),
     }
+    # Boards are an EE feature: without EE a board_ uuid is unknown.
+    boards = get_ee_module("ee.db.boards")
+    if boards is not None:
+        registry["board_"] = ("boards", boards.Board, "board_uuid")
+    # Plays are an EE feature: without EE a playground_ uuid is unknown.
+    playgrounds = get_ee_module("ee.db.playgrounds")
+    if playgrounds is not None:
+        registry["playground_"] = ("playgrounds", playgrounds.Playground, "playground_uuid")
+    return registry
 
 
 def _public_resource_dump(resource) -> dict:
@@ -166,16 +169,17 @@ def _public_resource_dump(resource) -> dict:
     key is that the client can never derive a storage path (bytes are only
     reachable via GET /media/{uuid}/file).
     """
-    from src.db.boards import Board, BoardRead
+    from src.core.ee_hooks import get_ee_module
     from src.db.communities.communities import Community
     from src.db.media.media import Media, MediaRead
     from src.services.communities.communities import community_read
 
     if isinstance(resource, Media):
         return MediaRead.model_validate(resource, from_attributes=True).model_dump()
-    if isinstance(resource, Board):
+    boards = get_ee_module("ee.db.boards")  # only an EE install has boards
+    if boards is not None and isinstance(resource, boards.Board):
         # The table row carries the raw collaborative document (ydoc_state).
-        return BoardRead.model_validate(resource, from_attributes=True).model_dump()
+        return boards.BoardRead.model_validate(resource, from_attributes=True).model_dump()
     if isinstance(resource, Community):
         # The moderators' word list is not for readers.
         return community_read(resource).model_dump()
@@ -207,10 +211,13 @@ async def _can_read_item(
     service's own rule, which also keeps private boards with no linked
     UserGroup to their members."""
     if resource_type == "boards":
-        from src.services.boards.boards import _check_board_read
+        from src.core.ee_hooks import get_ee_module
 
+        # Boards only resolve with EE (see _resource_registry), so its
+        # boards service is there whenever a board reaches this point.
+        board_service = get_ee_module("ee.services.boards.boards")
         try:
-            return await _check_board_read(
+            return await board_service._check_board_read(
                 request, resource, current_user, db_session, raise_on_deny=False
             )
         except HTTPException:
@@ -308,18 +315,34 @@ async def _resolve_items(
     ``_hidden_gated_uuids`` for ``viewer_id``. Boards, communities and media
     are checked through RBAC for the ``current_user`` when one is given.
     """
+    visible = await _visible_resources(
+        db_session, content_rows, include_private, viewer_id, request, current_user
+    )
+    return _assemble_items(content_rows, visible, sort_mode)
+
+
+async def _visible_resources(
+    db_session: AsyncSession,
+    content_rows: list[FolderContent],
+    include_private: bool,
+    viewer_id: Optional[int] = None,
+    request: Optional[Request] = None,
+    current_user=None,
+) -> dict[str, tuple[str, int, Any]]:
+    """{resource_uuid: (resource_type, rank, resource)} for the resources of
+    ``content_rows`` the viewer may see, one query per resource type however
+    many folders the rows come from. ``rank`` keeps the order the database
+    returned them in."""
     registry = _resource_registry()
 
     by_prefix: dict[str, list[str]] = {}
-    position_map: dict[str, int] = {}
     for row in content_rows:
-        position_map[row.resource_uuid] = row.position
         for prefix in registry:
             if row.resource_uuid.startswith(prefix):
                 by_prefix.setdefault(prefix, []).append(row.resource_uuid)
                 break
 
-    items: List[FolderContentItem] = []
+    visible: dict[str, tuple[str, int, Any]] = {}
     for prefix, uuids in by_prefix.items():
         resource_type, model, uuid_field = registry[prefix]
         uuid_col = getattr(model, uuid_field)
@@ -337,7 +360,7 @@ async def _resolve_items(
         if current_user is not None and viewer_id is not None and resource_type in _RBAC_GATED_RESOURCE_TYPES:
             # The per-item checks below reuse these rows and one authorship query.
             await prime_resource_access(request, db_session, current_user, rows, uuid_field)
-        for resource in rows:
+        for rank, resource in enumerate(rows):
             if not include_private and not getattr(resource, "public", False):
                 continue
             r_uuid = getattr(resource, uuid_field)
@@ -352,20 +375,47 @@ async def _resolve_items(
                 )
             ):
                 continue
-            items.append(
-                FolderContentItem(
-                    resource_uuid=r_uuid,
-                    resource_type=resource_type,
-                    position=position_map.get(r_uuid, 0),
-                    resource=_public_resource_dump(resource),
-                )
-            )
+            visible[r_uuid] = (resource_type, rank, resource)
+    return visible
 
+
+def _assemble_items(
+    content_rows: list[FolderContent], visible: dict[str, tuple[str, int, Any]], sort_mode: str
+) -> List[FolderContentItem]:
+    """One folder's items from its rows and the resolved resources: grouped by
+    type in the order the rows first name each type, then in database order,
+    before the sort mode applies."""
+    position_map: dict[str, int] = {}
+    types_order: dict[str, None] = {}
+    for row in content_rows:
+        position_map[row.resource_uuid] = row.position
+        found = visible.get(row.resource_uuid)
+        if found is not None:
+            types_order.setdefault(found[0], None)
+    type_rank = {resource_type: i for i, resource_type in enumerate(types_order)}
+    shown = sorted(
+        (visible[uuid] + (uuid,) for uuid in position_map if uuid in visible),
+        key=lambda entry: (type_rank[entry[0]], entry[1]),
+    )
+    items = [
+        FolderContentItem(
+            resource_uuid=r_uuid,
+            resource_type=resource_type,
+            position=position_map.get(r_uuid, 0),
+            resource=_public_resource_dump(resource),
+        )
+        for resource_type, _rank, resource, r_uuid in shown
+    ]
     return _sort_items(items, sort_mode)
 
 
-async def _build_breadcrumbs(db_session: AsyncSession, folder: Folder) -> List[FolderBreadcrumb]:
-    """Walk parent_folder_id up to the root."""
+async def _build_breadcrumbs(
+    db_session: AsyncSession, folder: Folder, known: Optional[dict[int, Optional[Folder]]] = None
+) -> List[FolderBreadcrumb]:
+    """Walk parent_folder_id up to the root. ``known`` holds folders already
+    loaded (by id), so sibling folders share the walk above them."""
+    if known is None:
+        known = {}
     crumbs: List[FolderBreadcrumb] = []
     current: Optional[Folder] = folder
     seen: set[int] = set()
@@ -374,86 +424,134 @@ async def _build_breadcrumbs(db_session: AsyncSession, folder: Folder) -> List[F
             break
         seen.add(current.id)
         crumbs.append(FolderBreadcrumb(folder_uuid=current.folder_uuid, name=current.name))
-        if current.parent_folder_id is None:
+        parent_id = current.parent_folder_id
+        if parent_id is None:
             break
-        current = (
-            await db_session.execute(
-                select(Folder).where(Folder.id == current.parent_folder_id)
-            )
-        ).scalars().first()
+        if parent_id not in known:
+            known[parent_id] = (
+                await db_session.execute(select(Folder).where(Folder.id == parent_id))
+            ).scalars().first()
+        current = known[parent_id]
     crumbs.reverse()
     return crumbs
+
+
+async def _item_counts(db_session: AsyncSession, folder_ids: List[int]) -> dict[int, int]:
+    """Sub-folders + leaf content per folder, in one grouped query per kind
+    (not two COUNTs per folder). Folders with nothing map to 0."""
+    from sqlalchemy import func
+
+    counts = {folder_id: 0 for folder_id in folder_ids}
+    if not folder_ids:
+        return counts
+    for column in (Folder.parent_folder_id, FolderContent.folder_id):
+        rows = (
+            await db_session.execute(
+                select(column, func.count()).where(column.in_(folder_ids)).group_by(column)
+            )
+        ).all()
+        for folder_id, count in rows:
+            counts[folder_id] += int(count)
+    return counts
+
+
+def _folder_summary(folder: Folder, total_items: int) -> FolderRead:
+    """A folder card without its children (a sub-folder in a listing)."""
+    return FolderRead(**folder.model_dump(), subfolders=[], items=[], breadcrumbs=[], total_items=total_items)
 
 
 async def _folder_to_read(
     db_session: AsyncSession,
     folder: Folder,
     include_private: bool,
-    with_children: bool = True,
     viewer_id: Optional[int] = None,
     request: Optional[Request] = None,
     current_user=None,
 ) -> FolderRead:
-    from sqlalchemy import func
-
-    subfolders: List[FolderRead] = []
-    items: List[FolderContentItem] = []
-    breadcrumbs: List[FolderBreadcrumb] = []
-
-    # Always compute a lightweight total count (sub-folders + leaf content) so
-    # cards show the right number even for nested folders rendered without
-    # their children loaded.
-    sub_count = (
-        await db_session.execute(
-            select(func.count()).select_from(Folder).where(Folder.parent_folder_id == folder.id)
+    return (
+        await _folders_to_read(
+            db_session, [folder], include_private, viewer_id, request=request, current_user=current_user
         )
-    ).scalar() or 0
-    content_count = (
-        await db_session.execute(
-            select(func.count()).select_from(FolderContent).where(FolderContent.folder_id == folder.id)
-        )
-    ).scalar() or 0
-    total_items = int(sub_count) + int(content_count)
+    )[0]
 
-    if with_children:
-        sort_mode = await _get_folders_sort_mode(db_session, folder.org_id)
-        sub_stmt = _apply_folder_sort(
-            select(Folder).where(Folder.parent_folder_id == folder.id), sort_mode
-        )
-        sub_rows = (await db_session.execute(sub_stmt)).scalars().all()
-        if current_user is not None and viewer_id is not None:
-            await prime_resource_access(request, db_session, current_user, sub_rows, "folder_uuid")
-        for sub in sub_rows:
-            if not include_private and not sub.public:
-                continue
-            if (
-                current_user is not None
-                and viewer_id is not None
-                and not await _can_read(request, current_user, db_session, sub.folder_uuid)
-            ):
-                continue
-            subfolders.append(
-                await _folder_to_read(db_session, sub, include_private, with_children=False)
-            )
 
-        content_rows = (
+async def _folders_to_read(
+    db_session: AsyncSession,
+    folders: List[Folder],
+    include_private: bool,
+    viewer_id: Optional[int] = None,
+    request: Optional[Request] = None,
+    current_user=None,
+    sort_modes: Optional[dict[int, str]] = None,
+) -> List[FolderRead]:
+    """Folders with their sub-folders, items and breadcrumbs: one query per
+    kind for the whole list, not a round of queries per folder.
+
+    Every folder carries a lightweight total count (sub-folders + leaf
+    content) so cards show the right number even for nested folders rendered
+    without their children loaded.
+    """
+    if not folders:
+        return []
+    sort_modes = dict(sort_modes or {})
+    for org_id in {folder.org_id for folder in folders}:
+        if org_id not in sort_modes:
+            sort_modes[org_id] = await _get_folders_sort_mode(db_session, org_id)
+    ids = [folder.id for folder in folders]
+    totals = await _item_counts(db_session, ids)
+
+    # Sub-folders, in each org's sort order.
+    sub_rows: list[Folder] = []
+    for org_id in sorted({folder.org_id for folder in folders}):
+        parent_ids = [folder.id for folder in folders if folder.org_id == org_id]
+        sub_rows += (
             await db_session.execute(
-                select(FolderContent).where(FolderContent.folder_id == folder.id)
+                _apply_folder_sort(select(Folder).where(Folder.parent_folder_id.in_(parent_ids)), sort_modes[org_id])
             )
         ).scalars().all()
-        items = await _resolve_items(
-            db_session, list(content_rows), include_private, sort_mode, viewer_id,
-            request=request, current_user=current_user,
-        )
-        breadcrumbs = await _build_breadcrumbs(db_session, folder)
+    if current_user is not None and viewer_id is not None:
+        await prime_resource_access(request, db_session, current_user, sub_rows, "folder_uuid")
+    visible_subs = []
+    for sub in sub_rows:
+        if not include_private and not sub.public:
+            continue
+        if (
+            current_user is not None
+            and viewer_id is not None
+            and not await _can_read(request, current_user, db_session, sub.folder_uuid)
+        ):
+            continue
+        visible_subs.append(sub)
+    sub_counts = await _item_counts(db_session, [sub.id for sub in visible_subs])
+    subs_by_parent: dict[int, List[FolderRead]] = {folder_id: [] for folder_id in ids}
+    for sub in visible_subs:
+        subs_by_parent[sub.parent_folder_id].append(_folder_summary(sub, sub_counts[sub.id]))
 
-    return FolderRead(
-        **folder.model_dump(),
-        subfolders=subfolders,
-        items=items,
-        breadcrumbs=breadcrumbs,
-        total_items=total_items,
+    content_rows = (
+        await db_session.execute(
+            select(FolderContent).where(FolderContent.folder_id.in_(ids)).order_by(FolderContent.id)
+        )
+    ).scalars().all()
+    rows_by_folder: dict[int, list[FolderContent]] = {folder_id: [] for folder_id in ids}
+    for row in content_rows:
+        rows_by_folder[row.folder_id].append(row)
+    visible = await _visible_resources(
+        db_session, list(content_rows), include_private, viewer_id, request=request, current_user=current_user,
     )
+
+    known: dict[int, Optional[Folder]] = {folder.id: folder for folder in folders}
+    result = []
+    for folder in folders:
+        result.append(
+            FolderRead(
+                **folder.model_dump(),
+                subfolders=subs_by_parent[folder.id],
+                items=_assemble_items(rows_by_folder[folder.id], visible, sort_modes[folder.org_id]),
+                breadcrumbs=await _build_breadcrumbs(db_session, folder, known),
+                total_items=totals[folder.id],
+            )
+        )
+    return result
 
 
 def accessible_folder_ids_select(org_id: int, acting_user_id: int):
@@ -794,21 +892,18 @@ async def get_folders(
     folders = (await db_session.execute(statement)).scalars().all()
 
     viewer_id = resolve_acting_user_id(current_user)
-    result = []
-    for folder in folders:
-        # Private folders can be restricted to UserGroups; membership in the org
-        # alone doesn't grant READ on those.
-        if include_private and not await _can_read(
-            request, current_user, db_session, folder.folder_uuid
-        ):
-            continue
-        result.append(
-            await _folder_to_read(
-                db_session, folder, include_private=include_private,
-                viewer_id=viewer_id, request=request, current_user=current_user,
-            )
-        )
-    return result
+    if include_private:
+        # Private folders can be restricted to UserGroups; membership in the
+        # org alone doesn't grant READ on those.
+        await prime_resource_access(request, db_session, current_user, folders, "folder_uuid")
+        folders = [
+            folder for folder in folders
+            if await _can_read(request, current_user, db_session, folder.folder_uuid)
+        ]
+    return await _folders_to_read(
+        db_session, list(folders), include_private, viewer_id,
+        request=request, current_user=current_user, sort_modes={int(org_id): sort_mode},
+    )
 
 
 async def reorder_folders(

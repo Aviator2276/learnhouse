@@ -1,7 +1,13 @@
 'use client'
 
 import React from 'react'
-import { PlanLevel, planMeetsRequirement } from '@services/plans/plans'
+import { PlanLevel } from '@services/plans/plans'
+import { useOrg } from '@components/Contexts/OrgContext'
+import {
+  getResolvedFeatures,
+  isResolvedFeatureAvailable,
+  shouldShowPlanBadge,
+} from '@lib/features/featureGrants'
 
 type BadgeSize = 'sm' | 'md' | 'lg'
 type BadgeVariant = 'light' | 'dark'
@@ -19,6 +25,12 @@ interface PlanBadgeProps {
   noMargin?: boolean
   /** Visual variant - light (default) for light backgrounds, dark for dark backgrounds */
   variant?: BadgeVariant
+  /**
+   * resolved_features key of the feature this badge sits on. When the backend
+   * reports it available (in the plan or granted to the org), the badge never
+   * renders, even with alwaysShow. Without it only the plan name is compared.
+   */
+  feature?: string
 }
 
 /**
@@ -30,6 +42,8 @@ const getPlanStyles = (plan: PlanLevel): string => {
       return 'bg-gradient-to-br from-blue-100 to-blue-200 text-blue-800 border-blue-200 shadow-sm shadow-blue-200/50'
     case 'pro':
       return 'bg-gradient-to-br from-purple-100 to-purple-200 text-purple-800 border-purple-200 shadow-sm shadow-purple-200/50'
+    case 'business':
+      return 'bg-gradient-to-br from-teal-100 to-teal-200 text-teal-800 border-teal-200 shadow-sm shadow-teal-200/50'
     case 'enterprise':
       return 'bg-gradient-to-br from-amber-100 to-amber-200 text-amber-800 border-amber-200 shadow-sm shadow-amber-200/50'
     default:
@@ -46,6 +60,8 @@ const getDarkPlanStyles = (plan: PlanLevel): string => {
       return 'bg-gradient-to-br from-blue-900/40 to-blue-800/30 text-blue-300 border-blue-700/30 shadow-sm shadow-blue-900/30'
     case 'pro':
       return 'bg-gradient-to-br from-purple-900/40 to-purple-800/30 text-purple-300 border-purple-700/30 shadow-sm shadow-purple-900/30'
+    case 'business':
+      return 'bg-gradient-to-br from-teal-900/40 to-teal-800/30 text-teal-300 border-teal-700/30 shadow-sm shadow-teal-900/30'
     case 'enterprise':
       return 'bg-gradient-to-br from-amber-900/40 to-amber-800/30 text-amber-300 border-amber-700/30 shadow-sm shadow-amber-900/30'
     default:
@@ -79,10 +95,15 @@ const PlanBadge: React.FC<PlanBadgeProps> = ({
   size = 'sm',
   alwaysShow = false,
   noMargin = false,
-  variant = 'light'
+  variant = 'light',
+  feature,
 }) => {
-  // Don't show badge if user meets the requirement (unless alwaysShow)
-  if (!alwaysShow && planMeetsRequirement(currentPlan, requiredPlan)) {
+  const org = useOrg() as any
+  const featureAvailable = feature ? isResolvedFeatureAvailable(getResolvedFeatures(org), feature) : false
+
+  // Don't show badge if user meets the requirement (unless alwaysShow), or
+  // already has the feature through the plan or a grant.
+  if (!shouldShowPlanBadge({ currentPlan, requiredPlan, alwaysShow, featureAvailable })) {
     return null
   }
 

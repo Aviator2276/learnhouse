@@ -4,7 +4,30 @@
 // previous/next links, ordered by the _meta.json files next to the pages.
 import fs from 'node:fs'
 import path from 'node:path'
-import { docs } from '@/.source/server'
+import { defineCollections } from 'fumadocs-mdx/macro'
+import { z } from 'zod'
+
+// Docs content: every .mdx under content/. Navigation order comes from the
+// _meta.json files, read below (not by fumadocs).
+const docs = defineCollections({
+  type: 'doc',
+  dir: 'content',
+  async: false,
+  lastModified: true,
+  schema: z.object({
+    title: z.string().optional(),
+    description: z.string().optional(),
+    // The search result title (<title>, Open Graph, JSON-LD headline), when it
+    // should differ from the page heading and sidebar label. Used as-is,
+    // without the " – LearnHouse Docs" suffix, so it can hold the words
+    // people actually search for.
+    seoTitle: z.string().optional(),
+    // npm package the page documents (e.g. @learnhouse/react). Adds
+    // SoftwareSourceCode structured data so search and AI engines can tie
+    // the page to the package.
+    package: z.string().optional(),
+  }),
+})
 
 const SITE_URL = 'https://docs.learnhouse.app'
 
@@ -32,9 +55,36 @@ function summarize(structured) {
   return first.slice(0, 157).replace(/\s+\S*$/, '') + '…'
 }
 
+// A "## Frequently asked questions" section, with one ### heading per
+// question, becomes FAQPage structured data. The questions stay ordinary page
+// content, so the .md routes and llms-full.txt carry them too.
+const FAQ_HEADING = /^(frequently asked questions|faq)$/i
+
+function extractFaq(toc, structured) {
+  const start = toc.findIndex((item) => item.depth === 2 && FAQ_HEADING.test(textOf(item.title).trim()))
+  if (start < 0) return []
+  const faq = []
+  for (const item of toc.slice(start + 1)) {
+    if (item.depth <= 2) break
+    if (item.depth !== 3) continue
+    const id = item.url.replace(/^#/, '')
+    const answer = (structured?.contents ?? [])
+      .filter((c) => c.heading === id)
+      .map((c) => c.content)
+      .join(' ')
+      // Plain text for structured data: no code ticks, link targets or hard wraps.
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/`/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (answer) faq.push({ question: textOf(item.title).trim(), answer })
+  }
+  return faq
+}
+
 // ── Pages ────────────────────────────────────────────────────────────────
 
-const pages = docs.docs.map((doc) => {
+const pages = docs.entries.map((doc) => {
   const route = toRoute(doc.info.path)
   const h1 = doc.toc.find((item) => item.depth === 1)
   return {
@@ -42,6 +92,9 @@ const pages = docs.docs.map((doc) => {
     slug: route === '/' ? [] : route.slice(1).split('/'),
     file: doc.info.path,
     title: doc.title || (h1 ? textOf(h1.title) : titleCase(route.split('/').pop() || 'Home')),
+    seoTitle: doc.seoTitle || null,
+    package: doc.package || null,
+    faq: extractFaq(doc.toc, doc.structuredData),
     description: doc.description || summarize(doc.structuredData),
     lastModified: doc.lastModified ?? null,
     body: doc.body,

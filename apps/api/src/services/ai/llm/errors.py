@@ -11,7 +11,12 @@ from __future__ import annotations
 import logging
 from typing import Iterator, Optional
 
-from pydantic_ai.exceptions import ModelQuotaExceededError, ModelRateLimitError
+from pydantic_ai.exceptions import (
+    ModelQuotaExceededError,
+    ModelRateLimitError,
+    ModelServerError,
+    ModelUnavailableError,
+)
 from starlette.exceptions import HTTPException
 
 AI_QUOTA_MESSAGE = "AI is temporarily unavailable: the AI usage limit has been reached. Please try again later."
@@ -39,19 +44,53 @@ def _is_429(exc: BaseException) -> bool:
     return 429 in (getattr(exc, "status_code", None), getattr(exc, "code", None))
 
 
+def _is_5xx(exc: BaseException) -> bool:
+    if isinstance(exc, (ModelUnavailableError, ModelServerError)):
+        return True
+    if isinstance(exc, HTTPException):
+        return False
+    return any(
+        isinstance(status, int) and 500 <= status < 600
+        for status in (getattr(exc, "status_code", None), getattr(exc, "code", None))
+    )
+
+
+def _is_spend_cap(exc: BaseException) -> bool:
+    if isinstance(exc, ModelQuotaExceededError):
+        return True
+    return _is_429(exc) and any(marker in str(exc).lower() for marker in _SPEND_CAP_MARKERS)
+
+
+def _matches(exc: Optional[BaseException], test) -> bool:
+    """True if ``exc``, or an exception it was raised from, passes ``test``.
+
+    A model with a backup (a gateway and the configured provider) raises one
+    group of every model's error when all of them fail. The group counts only
+    when each of its errors does: a quota on the gateway and an outage on the
+    backup is still an outage.
+    """
+    for e in _chain(exc):
+        if isinstance(e, BaseExceptionGroup):
+            return all(_matches(member, test) for member in e.exceptions)
+        if test(e):
+            return True
+    return False
+
+
 def is_quota_error(exc: Optional[BaseException]) -> bool:
     """True if ``exc``, or any exception it was raised from, is a provider 429."""
-    return any(_is_429(e) for e in _chain(exc))
+    return _matches(exc, _is_429)
 
 
 def is_spend_cap_error(exc: Optional[BaseException]) -> bool:
     """True for a quota error that retrying will not fix."""
-    for e in _chain(exc):
-        if isinstance(e, ModelQuotaExceededError):
-            return True
-        if _is_429(e) and any(marker in str(e).lower() for marker in _SPEND_CAP_MARKERS):
-            return True
-    return False
+    return _matches(exc, _is_spend_cap)
+
+
+def is_provider_unavailable(exc: Optional[BaseException]) -> bool:
+    """True if ``exc``, or any exception it was raised from, is a provider 5xx
+    (e.g. a 503 "service unavailable"): a transient outage on their side."""
+    return _matches(exc, _is_5xx)
 
 
 def log_ai_failure(log: logging.Logger, exc: BaseException, message: str, *args) -> None:

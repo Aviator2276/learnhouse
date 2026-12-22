@@ -47,7 +47,7 @@ function ScopedAction({
 }: {
   liveClass: LiveClass
   kind: 'cancel' | 'delete'
-  onConfirm: (scope: Scope) => Promise<void>
+  onConfirm: (_scope: Scope) => Promise<void>
 }) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)

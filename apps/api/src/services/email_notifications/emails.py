@@ -1,30 +1,21 @@
-"""The two community emails, drawn with LearnHouse's own email layout so they
-look like every other email the platform sends."""
+"""Community and assignment notifications using the shared email pipeline."""
 
 from __future__ import annotations
 
-import html
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import quote
 
+from src.services.email.blocks import Button, Heading, Items, Paragraph, Row, chip
+from src.services.email.branding import OrgEmailBranding
+from src.services.email.layout import Brand, Email
+from src.services.email.pipeline import send_email
+from src.services.email.registry import email_template
 from src.services.email.safe_text import email_org_name, email_user_name
+from src.services.email.templates.learning import UNREAD_LIST_LIMIT
 from src.services.security.profile_validation import sanitize_display_name
 from src.services.nudges.tokens import make_unsubscribe_token, verify_unsubscribe_token
-from src.services.users.emails import (
-    COLORS,
-    STYLES,
-    UNREAD_LIST_LIMIT,
-    _brand_logo_html,
-    _button_style,
-    _email_layout,
-    _send_notification_email,
-    _unread_row,
-)
-from src.services.email_notifications.rules import (
-    REASON_MENTION,
-    REASON_REPLY,
-)
+from src.services.email_notifications.rules import REASON_MENTION, REASON_REPLY
 
 SETTINGS_PATH = "/email-notifications"
 FOOTER_NOTE = "You get this email because of your email notification settings."
@@ -60,8 +51,7 @@ def discussion_url(base: str, community_uuid: str, discussion_uuid: str) -> str:
 
 
 def _category(org_id: int) -> str:
-    # The organization is part of the signature: a link from one
-    # organization's email cannot switch off another's.
+    # A link from one organization cannot switch off another's notifications.
     return f"notifications:{org_id}"
 
 
@@ -92,35 +82,6 @@ def _headers(one_click_url: str) -> Optional[dict]:
     }
 
 
-def _rows(entries: list) -> tuple:
-    shown = entries[:UNREAD_LIST_LIMIT]
-    rows = [
-        _unread_row(
-            {
-                "title": entry.title,
-                "author": entry.author,
-                "snippet": entry.snippet,
-                "count": entry.count if entry.count > 1 else 0,
-                "emoji": entry.emoji,
-            },
-            index == len(shown) - 1,
-        )
-        for index, entry in enumerate(shown)
-    ]
-    more = len(entries) - len(shown)
-    more_html = (
-        f'<p style="{STYLES["footer_text"]} margin: -12px 0 24px 0;">'
-        f"And {more} more discussion{'s' if more > 1 else ''}.</p>"
-        if more > 0 else ""
-    )
-    panel = (
-        f'<table role="presentation" class="lh-panel" width="100%" cellpadding="0" cellspacing="0" border="0" '
-        f'style="border: 1px solid {COLORS["border"]}; border-radius: 10px; border-collapse: separate; '
-        f'margin: 0 0 24px 0;">{"".join(rows)}</table>{more_html}'
-    )
-    return panel, shown
-
-
 def instant_heading(entries: list) -> str:
     if len(entries) != 1:
         return f"{len(entries)} discussions with new activity"
@@ -135,106 +96,6 @@ def instant_heading(entries: list) -> str:
     return f"{author} posted in {email_org_name(entry.community_name)}"
 
 
-def send_instant_email(
-    email: str,
-    username: str,
-    org_name: str,
-    entries: list,
-    base_url: str,
-    one_click_url: str = "",
-    lang: str = "en",
-    logo_url: Optional[str] = None,
-    sender_name: Optional[str] = None,
-    brand_color: Optional[str] = None,
-    powered_by: bool = True,
-):
-    """New posts and comments for one member, newest first. One email covers
-    every discussion, so a busy thread never becomes a stack of emails."""
-    safe_username = html.escape(email_user_name(username))
-    safe_org_name = html.escape(email_org_name(org_name))
-    heading = instant_heading(entries)
-    panel, shown = _rows(entries)
-
-    if len(entries) == 1:
-        cta_url = discussion_url(base_url, entries[0].community_uuid, entries[0].discussion_uuid)
-        cta_label = "Open discussion"
-    else:
-        cta_url, cta_label = f"{base_url}/communities", "Open communities"
-
-    body_content = f"""
-        <h1 style="{STYLES['h1']}">{html.escape(heading)}</h1>
-        <p style="{STYLES['p']}">Hi {safe_username}, here's what's new in {safe_org_name}.</p>
-        {panel}
-        <a href="{html.escape(cta_url)}" style="{_button_style(brand_color)}">{cta_label}</a>
-    """
-    first = shown[0]
-    return _send_notification_email(
-        to=email,
-        subject=heading if len(entries) == 1 else f"{heading} in {email_org_name(org_name)}",
-        body=_email_layout(
-            title=heading,
-            body_content=body_content,
-            footer_note=FOOTER_NOTE,
-            logo_html=_brand_logo_html(logo_url, org_name),
-            unsubscribe_url=f"{base_url}{SETTINGS_PATH}",
-            unsubscribe_label=SETTINGS_LABEL,
-            preheader=f"{email_user_name(first.author)}: {first.snippet}"[:120],
-            powered_by=powered_by,
-            lang=lang,
-        ),
-        headers=_headers(one_click_url),
-        sender_name=sender_name,
-    )
-
-
-def send_digest_email(
-    email: str,
-    username: str,
-    org_name: str,
-    entries: list,
-    new_posts: int,
-    new_comments: int,
-    base_url: str,
-    one_click_url: str = "",
-    lang: str = "en",
-    logo_url: Optional[str] = None,
-    sender_name: Optional[str] = None,
-    brand_color: Optional[str] = None,
-    powered_by: bool = True,
-):
-    """The week's most active discussions for one member."""
-    safe_username = html.escape(email_user_name(username))
-    clean_org_name = email_org_name(org_name)
-    heading = f"This week in {clean_org_name}"
-    panel, shown = _rows(entries)
-    posts = f"{new_posts} new post{'' if new_posts == 1 else 's'}"
-    comments = f"{new_comments} comment{'' if new_comments == 1 else 's'}"
-
-    body_content = f"""
-        <h1 style="{STYLES['h1']}">{html.escape(heading)}</h1>
-        <p style="{STYLES['p']}">Hi {safe_username}, here are the most active discussions from the past week: {posts} and {comments} in your communities.</p>
-        {panel}
-        <a href="{html.escape(base_url)}/communities" style="{_button_style(brand_color)}">Open communities</a>
-    """
-    return _send_notification_email(
-        to=email,
-        subject=heading,
-        body=_email_layout(
-            title=heading,
-            body_content=body_content,
-            footer_note="You get this email once a week. " + FOOTER_NOTE,
-            logo_html=_brand_logo_html(logo_url, org_name),
-            unsubscribe_url=f"{base_url}{SETTINGS_PATH}",
-            unsubscribe_label=SETTINGS_LABEL,
-            preheader=", ".join(_title(entry.title) for entry in shown)[:120],
-            powered_by=powered_by,
-            lang=lang,
-        ),
-        headers=_headers(one_click_url),
-        sender_name=sender_name,
-    )
-
-
 KIND_NEW = "new"
 KIND_DUE = "due"
 KIND_REMINDER = "reminder"
@@ -245,7 +106,6 @@ class AssignmentEntry:
     kind: str
     title: str
     course_name: str
-    # Ready to read, e.g. "Fri, Nov 20"; empty when there is no due date.
     due_text: str
     url: str
 
@@ -255,7 +115,11 @@ def _assignment_line(entry: AssignmentEntry) -> str:
         return f"Due {entry.due_text}. You haven't submitted it yet."
     if entry.kind == KIND_DUE:
         return f"The due date is now {entry.due_text}."
-    return f"New assignment. Due {entry.due_text}." if entry.due_text else "New assignment."
+    return (
+        f"New assignment. Due {entry.due_text}."
+        if entry.due_text
+        else "New assignment."
+    )
 
 
 def assignment_heading(entries: list) -> str:
@@ -270,66 +134,155 @@ def assignment_heading(entries: list) -> str:
     return f"New assignment in {email_org_name(entry.course_name)}"
 
 
-def send_assignment_email(
-    email: str,
-    username: str,
-    org_name: str,
-    entries: list,
-    base_url: str,
-    one_click_url: str = "",
-    lang: str = "en",
-    logo_url: Optional[str] = None,
-    sender_name: Optional[str] = None,
-    brand_color: Optional[str] = None,
-    powered_by: bool = True,
-):
-    """New assignments, changed due dates and reminders for one learner."""
-    safe_username = html.escape(email_user_name(username))
-    safe_org_name = html.escape(email_org_name(org_name))
-    heading = assignment_heading(entries)
+@email_template(
+    "notifications.updates",
+    category="community",
+    samples=(
+        {
+            "username": "Ada",
+            "base_url": "https://northwind.learnhouse.app",
+            "entries": [
+                Entry(
+                    "post",
+                    "community_1",
+                    "General",
+                    "discussion_1",
+                    "Next class",
+                    "Grace",
+                    "Bring your notebooks.",
+                )
+            ],
+        },
+    ),
+)
+def _updates(v: dict, lang: str, brand: Brand) -> Email:
+    """Community activity, weekly digest or assignment reminders for one member."""
+    entries = v["entries"]
     shown = entries[:UNREAD_LIST_LIMIT]
-    rows = "".join(
-        _unread_row(
-            {"title": entry.title, "author": entry.course_name, "snippet": _assignment_line(entry), "count": 0},
-            index == len(shown) - 1,
-        )
-        for index, entry in enumerate(shown)
-    )
-    more = len(entries) - len(shown)
-    more_html = (
-        f'<p style="{STYLES["footer_text"]} margin: -12px 0 24px 0;">'
-        f"And {more} more assignment{'s' if more > 1 else ''}.</p>"
-        if more > 0 else ""
-    )
-    if len(entries) == 1:
-        cta_url, cta_label = entries[0].url, "Open assignment"
-    else:
-        cta_url, cta_label = f"{base_url}/calendar", "Open calendar"
-
-    body_content = f"""
-        <h1 style="{STYLES['h1']}">{html.escape(heading)}</h1>
-        <p style="{STYLES['p']}">Hi {safe_username}, here's what changed in your courses at {safe_org_name}.</p>
-        <table role="presentation" class="lh-panel" width="100%" cellpadding="0" cellspacing="0" border="0"
-               style="border: 1px solid {COLORS['border']}; border-radius: 10px; border-collapse: separate; margin: 0 0 24px 0;">
-            {rows}
-        </table>{more_html}
-        <a href="{html.escape(cta_url)}" style="{_button_style(brand_color)}">{cta_label}</a>
-    """
     first = shown[0]
-    return _send_notification_email(
-        to=email,
-        subject=heading if len(entries) == 1 else f"{heading} in {email_org_name(org_name)}",
-        body=_email_layout(
-            title=heading,
-            body_content=body_content,
-            footer_note=FOOTER_NOTE,
-            logo_html=_brand_logo_html(logo_url, org_name),
-            unsubscribe_url=f"{base_url}{SETTINGS_PATH}",
-            unsubscribe_label=SETTINGS_LABEL,
-            preheader=f"{_title(first.title)}: {_assignment_line(first)}"[:120],
-            powered_by=powered_by,
-            lang=lang,
-        ),
-        headers=_headers(one_click_url),
-        sender_name=sender_name,
+    base = v["base_url"]
+    user = email_user_name(v["username"])
+    reason = FOOTER_NOTE
+    if isinstance(first, AssignmentEntry):
+        noun = "assignment"
+        heading = assignment_heading(entries)
+        intro = f"Hi {user}, here's what changed in your courses at {brand.name}."
+        rows = [
+            Row(
+                title=_title(e.title),
+                body=f"{email_org_name(e.course_name)}: {_assignment_line(e)}",
+            )
+            for e in shown
+        ]
+        preheader = f"{_title(first.title)}: {_assignment_line(first)}"
+        button = (
+            Button("Open assignment", first.url)
+            if len(entries) == 1
+            else Button("Open calendar", f"{base}/calendar")
+        )
+    else:
+        noun = "discussion"
+        rows = [
+            Row(
+                title=_title(e.title),
+                body=f"{email_user_name(e.author)}: {e.snippet}",
+                meta=chip(str(e.count)) if e.count > 1 else "",
+                avatar=e.emoji[:1],
+            )
+            for e in shown
+        ]
+        button = Button("Open communities", f"{base}/communities")
+        if "new_posts" in v:
+            heading = f"This week in {brand.name}"
+            posts, comments = v["new_posts"], v["new_comments"]
+            intro = (
+                f"Hi {user}, here are the most active discussions from the past week: "
+                f"{posts} new post{'' if posts == 1 else 's'} and "
+                f"{comments} comment{'' if comments == 1 else 's'} in your communities."
+            )
+            reason = "You get this email once a week. " + FOOTER_NOTE
+            preheader = ", ".join(_title(e.title) for e in shown)
+        else:
+            heading = instant_heading(entries)
+            intro = f"Hi {user}, here's what's new in {brand.name}."
+            preheader = f"{email_user_name(first.author)}: {first.snippet}"
+            if len(entries) == 1:
+                button = Button(
+                    "Open discussion",
+                    discussion_url(base, first.community_uuid, first.discussion_uuid),
+                )
+
+    more = len(entries) - len(shown)
+    return Email(
+        subject=heading
+        if len(entries) == 1 or "new_posts" in v
+        else f"{heading} in {brand.name}",
+        preheader=preheader[:120],
+        blocks=[
+            Heading(heading),
+            Paragraph(intro),
+            Items(
+                rows,
+                more=f"And {more} more {noun}{'s' if more > 1 else ''}."
+                if more
+                else "",
+            ),
+            button,
+        ],
+        reason=reason,
+        manage_url=f"{base}{SETTINGS_PATH}",
+        manage_label=SETTINGS_LABEL,
     )
+
+
+def _send(
+    email, username, org_name, entries, base_url, one_click_url, branding, **counts
+):
+    return send_email(
+        "notifications.updates",
+        to=email,
+        context={
+            "username": username,
+            "entries": entries,
+            "base_url": base_url,
+            **counts,
+        },
+        org=OrgEmailBranding(org_name=org_name, **branding),
+        headers=_headers(one_click_url),
+    )
+
+
+def send_instant_email(
+    email, username, org_name, entries, base_url, one_click_url="", **branding
+):
+    return _send(email, username, org_name, entries, base_url, one_click_url, branding)
+
+
+def send_digest_email(
+    email,
+    username,
+    org_name,
+    entries,
+    new_posts,
+    new_comments,
+    base_url,
+    one_click_url="",
+    **branding,
+):
+    return _send(
+        email,
+        username,
+        org_name,
+        entries,
+        base_url,
+        one_click_url,
+        branding,
+        new_posts=new_posts,
+        new_comments=new_comments,
+    )
+
+
+def send_assignment_email(
+    email, username, org_name, entries, base_url, one_click_url="", **branding
+):
+    return _send(email, username, org_name, entries, base_url, one_click_url, branding)

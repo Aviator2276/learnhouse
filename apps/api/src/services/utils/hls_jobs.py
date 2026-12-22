@@ -26,6 +26,8 @@ import threading
 from datetime import datetime, timezone
 from typing import Optional
 
+from botocore.exceptions import ClientError
+from sqlalchemy import and_, or_
 from sqlmodel import select
 
 from src.core.events.database import _async_session_factory
@@ -41,14 +43,49 @@ from src.services.courses.transfer.storage_utils import (
     upload_directory_to_s3_parallel,
 )
 from src.services.utils.hls_transcode import transcode_source_to_hls
+from src.services.utils.idle_poll import IdleBackoff
 
 logger = logging.getLogger(__name__)
 
 REDIS_QUEUE_KEY = "learnhouse:hls:queue"
 
 # Statuses the reconciler leaves alone. `unsupported` is a source that can never
-# be transcoded (e.g. an audio-only upload), so retrying it is pure noise.
-TERMINAL_STATUSES = frozenset({"ready", "unsupported"})
+# be transcoded (e.g. an audio-only upload), and `source_missing` one whose file
+# is gone from storage (or never resolvable), so retrying either is pure noise.
+# A fresh upload enqueues the job directly, so it still runs.
+TERMINAL_STATUSES = frozenset({"ready", "unsupported", "source_missing"})
+
+
+def is_settled(hls: Optional[dict]) -> bool:
+    """Whether automatic retries (reconciler, backfill) should leave this HLS
+    state alone. A job that ran into JOB_TIMEOUT_SECONDS would only run into it
+    again, so it waits for a new upload like the terminal statuses do."""
+    hls = hls or {}
+    status = hls.get("status")
+    return status in TERMINAL_STATUSES or (status == "failed" and hls.get("error") == "timeout")
+
+def _unsettled_in_sql(column):
+    """``not is_settled(column["hls"])`` as a SQL filter, so the reconciler
+    stops loading every settled video on each tick. A prefilter only: the rows
+    it keeps are still checked in Python, it just must never drop one that
+    is_settled would keep (a missing or non-object hls reads as NULL here and
+    as unsettled there)."""
+    status = column[("hls", "status")].as_string()
+    error = column[("hls", "error")].as_string()
+    return or_(
+        status.is_(None),
+        and_(
+            status.notin_(sorted(TERMINAL_STATUSES)),
+            or_(status != "failed", error.is_(None), error != "timeout"),
+        ),
+    )
+
+
+# _download_source outcomes.
+SOURCE_OK = "ok"
+SOURCE_MISSING = "missing"
+SOURCE_UNAVAILABLE = "unavailable"
+_MISSING_CODES = frozenset({"404", "NoSuchKey", "NotFound"})
 
 
 @contextlib.contextmanager
@@ -109,6 +146,14 @@ async def _upload_output(out_dir: str, prefix: str) -> bool:
 _consumer_task: Optional["asyncio.Task"] = None
 _reaper_task: Optional["asyncio.Task"] = None
 _consumer_children: set = set()
+# This process's consumer back-off; an enqueue here wakes it (see idle_poll).
+_backoff: Optional[IdleBackoff] = None
+
+
+def _wake_consumer() -> None:
+    if _backoff is not None:
+        _backoff.wake()
+
 # UUIDs currently transcoding on THIS pod, re-enqueued on shutdown so a pod
 # termination (deploy/autoscale) never leaves a job stuck at "processing".
 _inflight: set = set()
@@ -226,24 +271,42 @@ def _safe_filename(filename: str) -> bool:
     return True
 
 
-def _fetch_source(src_key: str, local_path: str) -> bool:
-    """Copy the source video to local_path (stream-download from R2, or local copy)."""
+def _is_missing_object(exc: Exception) -> bool:
+    """True when storage says the object does not exist (not a transient error)."""
+    if not isinstance(exc, ClientError):
+        return False
+    code = str((exc.response or {}).get("Error", {}).get("Code", ""))
+    return code in _MISSING_CODES
+
+
+def _download_source(src_key: str, local_path: str) -> str:
+    """Copy the source video to local_path (stream-download from R2, or local
+    copy). Returns SOURCE_OK, SOURCE_MISSING (the object is gone: retrying is
+    pointless) or SOURCE_UNAVAILABLE (anything else, worth a retry)."""
     if is_s3_enabled():
         client = get_storage_client()
         if not client:
-            return False
+            return SOURCE_UNAVAILABLE
         try:
             client.download_file(get_s3_bucket_name(), src_key, local_path)
-            return True
+            return SOURCE_OK
         except Exception as e:
+            if _is_missing_object(e):
+                logger.warning("HLS: source missing from storage %s", src_key)
+                return SOURCE_MISSING
             logger.error("HLS: failed to download source %s: %s", src_key, e)
-            return False
+            return SOURCE_UNAVAILABLE
     # Local filesystem: the source lives at the content-relative key.
     if os.path.isfile(src_key):
         shutil.copyfile(src_key, local_path)
-        return True
-    logger.error("HLS: local source missing %s", src_key)
-    return False
+        return SOURCE_OK
+    logger.warning("HLS: local source missing %s", src_key)
+    return SOURCE_MISSING
+
+
+def _fetch_source(src_key: str, local_path: str) -> bool:
+    """Boolean form of _download_source, for callers that only need success."""
+    return _download_source(src_key, local_path) == SOURCE_OK
 
 
 async def transcode_activity(activity_uuid: str) -> bool:
@@ -276,7 +339,11 @@ async def transcode_activity(activity_uuid: str) -> bool:
             # basename() is defensive belt-and-suspenders on top of _safe_filename.
             local_src = os.path.join(td, os.path.basename(filename))
             # Blocking I/O off the event loop (matters for the in-process worker).
-            if not await asyncio.to_thread(_fetch_source, src_key, local_src):
+            fetched = await asyncio.to_thread(_download_source, src_key, local_src)
+            if fetched == SOURCE_MISSING:
+                await _set_status(activity_uuid, "source_missing")
+                return False
+            if fetched != SOURCE_OK:
                 await _set_status(activity_uuid, "failed", error="source_unavailable")
                 return False
 
@@ -336,6 +403,8 @@ def enqueue(activity_uuid: str) -> None:
         client.rpush(REDIS_QUEUE_KEY, activity_uuid)
     except Exception as e:
         logger.warning("HLS: could not enqueue %s to Redis: %s", activity_uuid, e)
+        return
+    _wake_consumer()
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +450,8 @@ def enqueue_block(activity_uuid: str, block_uuid: str) -> None:
         client.rpush(REDIS_QUEUE_KEY, _block_item(activity_uuid, block_uuid))
     except Exception as e:  # pragma: no cover
         logger.warning("HLS: could not enqueue block %s to Redis: %s", block_uuid, e)
+        return
+    _wake_consumer()
 
 
 async def _set_block_status(block_uuid: str, status: str, **extra) -> None:
@@ -433,7 +504,10 @@ async def transcode_block(activity_uuid: str, block_uuid: str) -> bool:
     """
     info = await _resolve_block_source(block_uuid)
     if not info:
+        # Terminal, so the reconciler stops re-queueing it (no-op if the block
+        # itself is gone).
         logger.warning("HLS: no transcodable source for block %s", block_uuid)
+        await _set_block_status(block_uuid, "source_missing", reason="unresolvable")
         return False
 
     org_uuid, course_uuid, filename = info["org_uuid"], info["course_uuid"], info["filename"]
@@ -458,7 +532,11 @@ async def transcode_block(activity_uuid: str, block_uuid: str) -> bool:
     try:
         with scratch_dir() as td:
             local_src = os.path.join(td, os.path.basename(filename))
-            if not await asyncio.to_thread(_fetch_source, src_key, local_src):
+            fetched = await asyncio.to_thread(_download_source, src_key, local_src)
+            if fetched == SOURCE_MISSING:
+                await _set_block_status(block_uuid, "source_missing")
+                return False
+            if fetched != SOURCE_OK:
                 await _set_block_status(block_uuid, "failed", error="source_unavailable")
                 return False
 
@@ -533,7 +611,9 @@ async def _consumer_loop(poll_seconds: int = CONSUMER_POLL_SECONDS) -> None:
     if not client:
         logger.warning("HLS consumer: Redis unavailable; not started")
         return
+    global _backoff
     sem = asyncio.Semaphore(hls_concurrency())
+    backoff = _backoff = IdleBackoff(poll_seconds)
     logger.info("HLS in-app consumer started (concurrency=%s)", hls_concurrency())
 
     async def _run(item: str) -> None:
@@ -586,8 +666,9 @@ async def _consumer_loop(poll_seconds: int = CONSUMER_POLL_SECONDS) -> None:
             continue
         if not item:
             sem.release()
-            await asyncio.sleep(poll_seconds)
+            await backoff.idle()
             continue
+        backoff.found()
         raw_item = item.decode() if isinstance(item, (bytes, bytearray)) else item
         task = asyncio.create_task(_run(raw_item))  # releases the permit when done
         _consumer_children.add(task)
@@ -599,7 +680,8 @@ async def reconcile_unfinished(max_retries: Optional[int] = None) -> dict:
     the clean auto-retry system that replaces manual re-triggering.
 
     Per video it:
-      * skips ones that are `ready`, already queued, or actively transcoding
+      * skips settled ones (`ready`, terminal, or timed out; see is_settled),
+        already queued, or actively transcoding
         (a live heartbeated processing lease exists);
       * otherwise (re)queues it, whether interrupted `processing`, `failed`, a lost
         `queued`, or never-started (no hls), bumping a Redis retry counter;
@@ -625,15 +707,15 @@ async def reconcile_unfinished(max_retries: Optional[int] = None) -> dict:
     async with _async_session_factory() as db:
         rows = (await db.execute(
             select(Activity).where(
-                Activity.activity_sub_type == ActivitySubTypeEnum.SUBTYPE_VIDEO_HOSTED
+                Activity.activity_sub_type == ActivitySubTypeEnum.SUBTYPE_VIDEO_HOSTED,
+                Activity.content["filename"].as_string().is_not(None),
+                _unsettled_in_sql(Activity.extra_metadata),
             )
         )).scalars().all()
         for a in rows:
             if not (a.content or {}).get("filename"):
                 continue
-            hls = (a.extra_metadata or {}).get("hls") or {}
-            if hls.get("status") in TERMINAL_STATUSES:
-                continue
+            hls = (a.extra_metadata or {}).get("hls") or {}  # unsettled: filtered in SQL
             uuid = a.activity_uuid
             if uuid in pending:
                 skipped += 1
@@ -671,15 +753,18 @@ async def reconcile_unfinished(max_retries: Optional[int] = None) -> dict:
 
         # Video BLOCKS: same retry/lease/dedup logic, keyed by block:{uuid}.
         brows = (await db.execute(
-            select(Block).where(Block.block_type == BlockTypeEnum.BLOCK_VIDEO)
+            select(Block).where(
+                Block.block_type == BlockTypeEnum.BLOCK_VIDEO,
+                Block.content["file_id"].as_string().is_not(None),
+                Block.content["activity_uuid"].as_string().is_not(None),
+                _unsettled_in_sql(Block.content),
+            )
         )).scalars().all()
         for b in brows:
             content = b.content or {}
             if not content.get("file_id"):
                 continue
-            hls = content.get("hls") or {}
-            if hls.get("status") in TERMINAL_STATUSES:
-                continue
+            hls = content.get("hls") or {}  # unsettled: filtered in SQL
             activity_uuid = content.get("activity_uuid")
             if not activity_uuid:
                 continue
@@ -787,11 +872,11 @@ async def _pending_targets(limit: int = 0) -> list[str]:
                 )
             )
         ).scalars().all()
-        # ((... or {}).get("hls") or {}) guards against extra_metadata={"hls": None}.
+        # (... or {}).get("hls") guards against extra_metadata={"hls": None}.
         targets = [
             a.activity_uuid
             for a in activities
-            if ((a.extra_metadata or {}).get("hls") or {}).get("status") not in TERMINAL_STATUSES
+            if not is_settled((a.extra_metadata or {}).get("hls"))
             and (a.content or {}).get("filename")
         ]
     if limit and limit > 0:

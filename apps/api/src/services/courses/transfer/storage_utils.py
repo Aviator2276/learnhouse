@@ -83,9 +83,15 @@ def get_storage_client():
         # Cloudflare R2 requires SigV4 and the "auto" region; without this,
         # botocore falls back to SigV2 for presigned URLs (the legacy
         # AWSAccessKeyId/Signature/Expires form), which R2 rejects with 401.
-        # Overridable via LEARNHOUSE_S3_API_REGION for real AWS S3 / MinIO, which
-        # validate the region against the endpoint.
-        region = os.environ.get("LEARNHOUSE_S3_API_REGION") or "auto"
+        # Overridable via LEARNHOUSE_S3_API_REGION (or the standard AWS region
+        # variables the upload client already reads) for real AWS S3 / MinIO,
+        # which validate the region against the endpoint.
+        region = (
+            os.environ.get("LEARNHOUSE_S3_API_REGION")
+            or os.environ.get("AWS_REGION")
+            or os.environ.get("AWS_DEFAULT_REGION")
+            or "auto"
+        )
         _s3_client = boto3.client(
             "s3",
             endpoint_url=learnhouse_config.hosting_config.content_delivery.s3api.endpoint_url,
@@ -117,6 +123,22 @@ def is_s3_enabled() -> bool:
 # Cache-Control window (see stream.py) so a browser-cached 302 never points at
 # an already-expired URL. 24h TTL + 6h cache leaves ≥18h of validity margin.
 PRESIGNED_URL_TTL_SECONDS = 24 * 60 * 60
+
+# Reuse window for a link signed with temporary credentials (an IAM role).
+# Such a link stops working when the credentials expire, whatever its own
+# lifetime says. botocore renews them at least 10 minutes before they expire,
+# so a fresh link always has longer than this left.
+TEMPORARY_LINK_REUSE_SECONDS = 5 * 60
+
+
+def presigned_url_reuse_seconds(url: str, default: int) -> int:
+    """
+    How long a browser may reuse a presigned URL: ``default`` for fixed access
+    keys, a short window when the URL was signed with temporary credentials.
+    """
+    if "X-Amz-Security-Token=" in url:
+        return min(default, TEMPORARY_LINK_REUSE_SECONDS)
+    return default
 
 
 def generate_presigned_get_url(

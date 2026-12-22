@@ -44,7 +44,7 @@ interface Props {
   courseUuid?: string | null
   /** Editing an existing class instead of scheduling a new one. */
   existing?: LiveClass
-  onDone: (classes: LiveClass[]) => void
+  onDone: (_classes: LiveClass[]) => void
   onCancel: () => void
 }
 

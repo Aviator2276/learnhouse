@@ -13,17 +13,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
-from google.genai.errors import ClientError
+from google.genai.errors import ClientError, ServerError
 from pydantic_ai.exceptions import (
     ModelHTTPError,
     ModelQuotaExceededError,
     ModelRateLimitError,
+    ModelUnavailableError,
 )
 
 from src.services.ai.llm import errors
 from src.services.ai.llm.errors import (
     AI_QUOTA_MESSAGE,
     ai_error_message,
+    is_provider_unavailable,
     is_quota_error,
     is_spend_cap_error,
     log_ai_failure,
@@ -41,6 +43,14 @@ def _spend_cap():
 
 def _rate_limited():
     return ModelHTTPError(429, "gemini-embedding-001", {"error": {"code": 429, "message": RATE_LIMIT}})
+
+
+def _unavailable():
+    return ModelHTTPError(503, "gemini-embedding-001", {"error": {"code": 503, "message": "The service is currently unavailable."}})
+
+
+def _sdk_unavailable():
+    return ServerError(503, {"error": {"code": 503, "message": "The service is currently unavailable.", "status": "UNAVAILABLE"}})
 
 
 def _wrapped(inner: BaseException) -> RuntimeError:
@@ -101,6 +111,40 @@ class TestClassification:
         assert not is_quota_error(ModelHTTPError(500, "gemini", "oops"))
         assert not is_spend_cap_error(ValueError("exceeded its monthly spending cap"))
 
+    def test_every_model_of_a_fallback_hitting_its_limit_is_a_quota_error(self):
+        # A gateway with the configured provider as backup raises one group of
+        # both errors when both fail.
+        from pydantic_ai.exceptions import FallbackExceptionGroup
+
+        both_limited = FallbackExceptionGroup("All models failed", [ModelQuotaExceededError("or", "credits"), _rate_limited()])
+        assert is_quota_error(both_limited)
+        assert is_quota_error(_wrapped(both_limited))
+        assert ai_error_message(both_limited, "default") == AI_QUOTA_MESSAGE
+        # Waiting may still help the backup.
+        assert not is_spend_cap_error(both_limited)
+        both_capped = FallbackExceptionGroup("All models failed", [ModelQuotaExceededError("or", "credits"), _spend_cap()])
+        assert is_spend_cap_error(both_capped)
+        # A limit on one and an outage on the other is a real failure.
+        mixed = FallbackExceptionGroup("All models failed", [_rate_limited(), ModelHTTPError(500, "gemini", "oops")])
+        assert not is_quota_error(mixed)
+        assert not is_spend_cap_error(mixed)
+
+    def test_provider_outage_is_unavailable_not_quota(self):
+        for exc in (_unavailable(), _sdk_unavailable(), ModelUnavailableError("gemini", "down"), _wrapped(_unavailable())):
+            assert is_provider_unavailable(exc)
+            assert not is_quota_error(exc)
+
+    def test_other_failures_are_not_unavailable(self):
+        assert not is_provider_unavailable(None)
+        assert not is_provider_unavailable(ValueError("boom"))
+        assert not is_provider_unavailable(_rate_limited())
+        # Our own 503 is not the provider's.
+        assert not is_provider_unavailable(HTTPException(status_code=503, detail="busy"))
+        # Non-HTTP codes (e.g. SQLAlchemy's error codes) are ignored.
+        from sqlalchemy.exc import IntegrityError
+
+        assert not is_provider_unavailable(IntegrityError("INSERT", {}, Exception("fk")))
+
     def test_cyclic_chain_terminates(self):
         exc = ValueError("loop")
         exc.__cause__ = exc
@@ -159,6 +203,28 @@ class TestEmbeddingRetries:
         assert embed.await_count == embedding_service.MAX_RETRIES
         assert all(r.levelno == logging.WARNING for r in caplog.records)
 
+    async def test_provider_outage_is_retried_then_warns(self, caplog):
+        embed = AsyncMock(side_effect=_unavailable())
+        with patch.object(embedding_service, "embed_documents", embed), caplog.at_level(logging.WARNING):
+            with pytest.raises(ModelHTTPError):
+                await embedding_service.generate_embeddings(["a"])
+        assert embed.await_count == embedding_service.MAX_RETRIES
+        assert all(r.levelno == logging.WARNING for r in caplog.records)
+
+    async def test_provider_outage_that_recovers_returns_the_vectors(self, caplog):
+        embed = AsyncMock(side_effect=[_unavailable(), [[0.1]]])
+        with patch.object(embedding_service, "embed_documents", embed), caplog.at_level(logging.WARNING):
+            assert await embedding_service.generate_embeddings(["a"]) == [[0.1]]
+        assert [r.levelno for r in caplog.records] == [logging.WARNING]
+
+    async def test_single_provider_outage_warns(self, caplog):
+        embed = AsyncMock(side_effect=_unavailable())
+        with patch.object(embedding_service, "embed_query", embed), caplog.at_level(logging.WARNING):
+            with pytest.raises(ModelHTTPError):
+                await embedding_service.embed_single_text("q")
+        assert embed.await_count == embedding_service.MAX_RETRIES
+        assert [r.levelno for r in caplog.records] == [logging.WARNING]
+
     async def test_other_failures_still_log_an_error(self, caplog):
         embed = AsyncMock(side_effect=ValueError("bad input"))
         with patch.object(embedding_service, "embed_documents", embed), caplog.at_level(logging.WARNING):
@@ -198,6 +264,15 @@ class TestIndexing:
         assert record.levelno == logging.WARNING
         assert "activity:7" in record.getMessage()
 
+    async def test_provider_outage_warns(self, caplog):
+        run = AsyncMock(side_effect=_wrapped(_unavailable()))
+        with patch.object(pipeline, "run", run), caplog.at_level(logging.WARNING):
+            await queue._run(ContentRef.activity(7))
+        (record,) = caplog.records
+        assert record.levelno == logging.WARNING
+        assert record.exc_info is None
+        assert "activity:7 (AI provider unavailable)" in record.getMessage()
+
     async def test_other_failure_logs_an_error(self, caplog):
         run = AsyncMock(side_effect=ValueError("bad row"))
         with patch.object(pipeline, "run", run), caplog.at_level(logging.WARNING):
@@ -208,7 +283,7 @@ class TestIndexing:
 
     def test_nul_bytes_are_stripped_before_storage(self):
         """Postgres text rejects 0x00, which PDF extraction can produce."""
-        extraction = SimpleNamespace(segments=[SimpleNamespace(text="Page\x00 one\x00")])
+        extraction = SimpleNamespace(segments=[SimpleNamespace(text="Page\x00 one\x00", source_type="pdf_block")])
         chunks = pipeline._chunks(extraction)
         assert [text for text, _, _ in chunks] == ["Page one"]
 
@@ -224,6 +299,23 @@ class TestBeforeSend:
 
         exc = _wrapped(_spend_cap())
         assert app._before_send({"transaction": "/x"}, {"exc_info": (type(exc), exc, None)}) is None
+
+    def test_sdk_captured_provider_outages_are_dropped(self):
+        """The Google SDK integration reports a 503 on every attempt, retried
+        ones included; the handled failure is logged on its own."""
+        import app
+
+        exc = _sdk_unavailable()
+        event = {"transaction": "x", "exception": {"values": [{"type": "ServerError", "mechanism": {"type": "google_genai", "handled": False}}]}}
+        assert app._before_send(event, {"exc_info": (type(exc), exc, None)}) is None
+
+    def test_logged_provider_outages_are_kept(self):
+        import app
+
+        exc = _wrapped(_unavailable())
+        event = {"transaction": "x", "exception": {"values": [{"type": "RuntimeError", "mechanism": {"type": "logging"}}]}}
+        assert app._before_send(event, {"exc_info": (type(exc), exc, None)}) is event
+        assert app._before_send({"transaction": "x"}, {"exc_info": (type(exc), exc, None)}) is not None
 
     def test_other_events_are_kept(self):
         import app
@@ -278,8 +370,7 @@ def _error_event(chunks):
 class TestStreamingEndpoints:
     @pytest.fixture(autouse=True)
     def _no_side_effects(self):
-        with patch("src.security.features_utils.usage.refund_ai_credit"), patch(
-            "src.routers.ai.magicblocks.refund_ai_credit"
+        with patch("src.security.features_utils.usage.refund_ai_credit"), patch("src.security.features_utils.usage.refund_ai_credit"
         ), patch("src.routers.ai.ai.save_message_to_history"):
             yield
 
@@ -336,3 +427,9 @@ class TestStreamingEndpoints:
 
 def test_module_exports_quota_message():
     assert errors.AI_QUOTA_MESSAGE == AI_QUOTA_MESSAGE
+
+
+@pytest.fixture(autouse=True)
+def _ai_credit_store(ai_credit_spy):
+    """Fake credit store + usage ledger for metered AI charges (conftest)."""
+    yield ai_credit_spy

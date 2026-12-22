@@ -68,8 +68,20 @@ async def test_discovery(client):
     assert (await client.get("/.well-known/openid-configuration")).json() == asm
 
 
+async def test_openai_apps_challenge(client):
+    with patch("config.config.get_learnhouse_config") as get_config:
+        get_config.return_value.mcp_config = SimpleNamespace(openai_apps_challenge=None)
+        assert (await client.get("/.well-known/openai-apps-challenge")).status_code == 404
+        get_config.return_value.mcp_config = SimpleNamespace(openai_apps_challenge=" tok_123\n")
+        res = await client.get("/.well-known/openai-apps-challenge")
+    assert res.status_code == 200 and res.text == "tok_123" and res.headers["content-type"].startswith("text/plain")
+
+
 async def test_register_errors_and_rate_limit(app, client):
     resp = await client.post("/oauth/register", content=b"not json", headers={"content-type": "application/json"})
+    assert resp.status_code == 400 and resp.json()["error"] == "invalid_client_metadata"
+    # A non-string grant type is a 400, not a 500.
+    resp = await client.post("/oauth/register", json={"redirect_uris": [REDIRECT], "grant_types": ["authorization_code", {}]})
     assert resp.status_code == 400 and resp.json()["error"] == "invalid_client_metadata"
     with patch.object(mcp_oauth, "check_rate_limit", return_value=(False, 99, 60)):
         assert (await client.post("/oauth/register", json={})).status_code == 429
@@ -162,6 +174,46 @@ async def test_connections_and_settings(app, client, db, org, admin_user, regula
 
     with patch.object(mcp_oauth.oauth, "revoke_grant_by_uuid", new_callable=AsyncMock, return_value=True):
         assert (await client.delete(f"/api/v1/mcp/orgs/{org.id}/connections/g")).status_code == 200
+
+
+async def test_consent_for_several_orgs_and_disconnecting_everywhere(app, client, org, admin_user, regular_user):
+    as_user(app, admin_user)
+    token = await _consent_token(client, await register(client))
+    with patch.object(mcp_oauth.oauth, "decide_authorization", new_callable=AsyncMock, return_value="https://x") as decide:
+        await client.post("/api/v1/mcp/oauth/authorize", json={"request": token, "approve": True, "org_ids": [1, 2]})
+        await client.post("/api/v1/mcp/oauth/authorize", json={"request": token, "approve": True, "all_orgs": True})
+    assert [c.kwargs for c in decide.call_args_list] == [
+        {"org_ids": [1, 2], "all_orgs": False}, {"org_ids": [], "all_orgs": True},
+    ]
+    with patch.object(mcp_oauth.oauth, "revoke_grant_by_uuid", new_callable=AsyncMock, return_value=True) as revoke:
+        await client.delete(f"/api/v1/mcp/orgs/{org.id}/connections/g")
+        await client.delete(f"/api/v1/mcp/orgs/{org.id}/connections/g", params={"everywhere": "true"})
+    # An admin may cut anyone off from this organization, but end a
+    # connection everywhere only when it is their own.
+    assert [c.kwargs["user_id"] for c in revoke.call_args_list] == [None, admin_user.id]
+
+
+async def test_a_held_session_manages_its_own_org_only(app, client, db, org, other_org, admin_user, user_role):
+    from src.db.user_organizations import UserOrganization
+    from src.security.session_context import SessionProvenance, set_session_provenance
+
+    db.add(UserOrganization(user_id=admin_user.id, org_id=other_org.id, role_id=user_role.id, creation_date="", update_date=""))
+    await db.commit()
+
+    async def held_user():
+        set_session_provenance(SessionProvenance(amr="password", org_id=org.id, custom_domain=True))
+        return admin_user
+
+    app.dependency_overrides[get_current_user] = held_user
+    with patch.object(mcp_oauth.oauth, "revoke_grant_by_uuid", new=AsyncMock(return_value=True)) as revoke:
+        here = f"/api/v1/mcp/orgs/{org.id}/connections"
+        there = f"/api/v1/mcp/orgs/{other_org.id}/connections"
+        assert (await client.get(here)).status_code == 200
+        assert (await client.get(there)).status_code == 403
+        assert (await client.delete(f"{there}/g")).status_code == 403
+        assert (await client.delete(f"{here}/g", params={"everywhere": "true"})).status_code == 403
+        revoke.assert_not_awaited()
+        assert (await client.delete(f"{here}/g")).status_code == 200
 
 
 async def test_consent_error_status_passthrough(app, client, org, admin_user):

@@ -43,6 +43,17 @@ describe("safeNextPath", () => {
 });
 
 describe("startAuthentikLogin", () => {
+  test("passes the organization invite and return path to Authentik signup", async () => {
+    globalThis.fetch = mock(async (_url, init) => {
+      expect(JSON.parse(init.body)).toEqual({
+        org_id: 3, invite_code: "invite-42", next: "/course/42",
+      });
+      return jsonResponse(200, { url: "https://auth.test/authorize", state: "st", binding: "bd" });
+    });
+    await mod.startAuthentikLogin({ orgId: 3, inviteCode: "invite-42", next: "/course/42" });
+    expect(assigned).toBe("https://auth.test/authorize");
+  });
+
   test("stores the binding for this tab only and goes to Authentik", async () => {
     globalThis.fetch = mock(async (url, init) => {
       expect(url).toBe("/api/auth/authentik/authorize");

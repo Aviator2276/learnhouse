@@ -29,12 +29,25 @@ TRANSCRIBE_TIMEOUT_S = 8 * 60
 TRANSLATE_TIMEOUT_S = 5 * 60
 # Guard rails so a single job can't consume unbounded provider quota/time.
 MAX_CHUNKS = 60  # up to 10h of audio
+# Chunks of one recording transcribed at the same time. Each is an
+# independent model call; one at a time made a 2-hour lecture (12 chunks)
+# wait for 12 calls back to back.
+TRANSCRIBE_CONCURRENCY = 3
 
 # WebVTT timestamps: the hours field is OPTIONAL. Models (Gemini) commonly emit
 # MM:SS.mmm (e.g. "00:01.800"); the spec also allows HH:MM:SS.mmm. Accept both, since
 # requiring hours made every real transcript match zero cues.
 _TS = r"(?:\d+:)?\d{1,2}:\d{2}[.,]\d{3}"
 _CUE_TIME_RE = re.compile(rf"({_TS})\s*-->\s*({_TS})")
+
+# What ffmpeg prints when ``-vn`` leaves nothing to write: the source has no
+# audio track (a screen recording or a silent clip).
+_NO_AUDIO_STREAM = "does not contain any stream"
+
+
+class NoSpeechError(ValueError):
+    """The media has nothing to caption: no audio track, or no speech in it
+    (silence, music). An expected outcome for some uploads, not a failure."""
 
 
 # --------------------------------------------------------------------------
@@ -47,6 +60,9 @@ def _run(args: list[str], timeout: int) -> tuple[int, bytes, bytes]:
     try:
         p = subprocess.run(args, capture_output=True, timeout=timeout)
         return p.returncode, p.stdout or b"", p.stderr or b""
+    except FileNotFoundError:
+        # ffmpeg/ffprobe not installed (or LEARNHOUSE_FFMPEG_PATH points nowhere).
+        return 127, b"", f"{args[0]} not found: install ffmpeg or set LEARNHOUSE_FFMPEG_PATH".encode()
     except subprocess.TimeoutExpired as e:
         return -1, (e.stdout or b""), (e.stderr or b"")
 
@@ -79,7 +95,8 @@ async def extract_audio_chunks(src_path: str, out_dir: str) -> list[str]:
     """Extract mono 16 kHz MP3 audio and split it into CHUNK_SECONDS segments.
 
     Returns the ordered list of chunk file paths (chunk N covers
-    [N*CHUNK_SECONDS, (N+1)*CHUNK_SECONDS)). Empty list on failure.
+    [N*CHUNK_SECONDS, (N+1)*CHUNK_SECONDS)). Empty list on failure. Raises
+    NoSpeechError when the source has no audio track.
     """
     pattern = os.path.join(out_dir, "chunk_%04d.mp3")
     rc, _, stderr = await asyncio.to_thread(
@@ -89,6 +106,8 @@ async def extract_audio_chunks(src_path: str, out_dir: str) -> list[str]:
          "-f", "segment", "-segment_time", str(CHUNK_SECONDS), pattern],
         AUDIO_EXTRACT_TIMEOUT_S,
     )
+    if rc != 0 and _NO_AUDIO_STREAM in (stderr or b"").decode(errors="replace"):
+        raise NoSpeechError("no audio track")
     if rc != 0:
         logger.error("Caption audio extraction failed (rc=%s): %s", rc, (stderr or b"").decode()[:400])
         return []
@@ -197,13 +216,45 @@ _TRANSCRIBE_SYSTEM = (
 )
 
 
+def _read_bytes(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+async def _bounded_in_order(factories, limit: int) -> list:
+    """Run the coroutine factories at most ``limit`` at a time and return
+    their results in order. The first failure cancels the rest and is
+    raised as it is (no exception group), like the sequential loop it
+    replaces."""
+    sem = asyncio.Semaphore(limit)
+    failed = asyncio.Event()
+
+    async def run(factory):
+        async with sem:
+            if failed.is_set():  # a sibling failed while this one waited
+                raise asyncio.CancelledError
+            try:
+                return await factory()
+            except BaseException:
+                failed.set()
+                raise
+
+    tasks = [asyncio.ensure_future(run(f)) for f in factories]
+    try:
+        return list(await asyncio.gather(*tasks))
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def _transcribe_chunk(audio_path: str, model_name: str, source_language: Optional[str]) -> str:
     from pydantic_ai import BinaryContent  # local import: heavy dep, keeps module import cheap
 
     from src.services.ai.llm import generate
 
-    with open(audio_path, "rb") as f:
-        audio = f.read()
+    audio = await asyncio.to_thread(_read_bytes, audio_path)
     lang_hint = (
         f"The spoken language is '{source_language}'. " if source_language and source_language != "auto" else ""
     )
@@ -227,18 +278,22 @@ async def transcribe_to_vtt(
 ) -> str:
     """Transcribe ordered audio chunks and stitch into one WebVTT document.
 
-    Chunk N's timestamps are offset by N*CHUNK_SECONDS. Raises ValueError if the
-    result has no cues (nothing usable transcribed).
+    Chunk N's timestamps are offset by N*CHUNK_SECONDS. Raises NoSpeechError if
+    the result has no cues (nothing usable transcribed).
     """
     if not audio_chunks:
         raise ValueError("no audio to transcribe")
-    pieces: list[str] = []
-    for i, path in enumerate(audio_chunks):
-        vtt = await _transcribe_chunk(path, model_name, source_language)
-        pieces.append(shift_vtt(vtt, i * CHUNK_SECONDS))
+    vtts = await _bounded_in_order(
+        [
+            (lambda path=path: _transcribe_chunk(path, model_name, source_language))
+            for path in audio_chunks
+        ],
+        TRANSCRIBE_CONCURRENCY,
+    )
+    pieces = [shift_vtt(vtt, i * CHUNK_SECONDS) for i, vtt in enumerate(vtts)]
     merged = merge_vtt_chunks(pieces)
     if not has_cues(merged):
-        raise ValueError("transcription produced no cues")
+        raise NoSpeechError("transcription produced no cues")
     return merged
 
 

@@ -12,7 +12,6 @@ Three separate holes are covered here:
   placeholder resolves to no org at all.
 """
 
-import shutil
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -129,19 +128,17 @@ async def other_org_admin(db, other_org):
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def stored_files():
-    """Write real files under content/ for the filesystem serving branch."""
-    created = []
+def stored_files(tmp_path, monkeypatch):
+    """Give each worker its own content tree, including parametrized cases."""
+    monkeypatch.chdir(tmp_path)
 
     def _write(rel):
         path = Path("content") / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(FILE_BYTES)
-        created.append(rel)
         return rel
 
-    yield _write
-    shutil.rmtree(Path("content") / "orgs" / "org_test", ignore_errors=True)
+    return _write
 
 
 async def _mk_media(db, org, *, name, storage_key="", file_format="pdf",

@@ -220,6 +220,39 @@ async def test_requeue_stale_processing(monkeypatch, db, org, course, chapter, a
     assert n == 1 and pushed == ["stale"]
 
 
+async def test_requeue_stale_loads_only_processing_jobs(monkeypatch, db, org, course, chapter, activity):
+    """The reaper filters in SQL instead of loading every hosted video."""
+    from sqlalchemy import event
+
+    _bind_session(monkeypatch, db)
+    old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    await _add_caption_activity(db, org, course, "proc_old", captions={"status": "processing", "updated_at": old})
+    await _add_caption_activity(db, org, course, "proc_nots", captions={"status": "processing"})
+    await _add_caption_activity(db, org, course, "done1", captions={"status": "ready"})
+    await _add_caption_activity(db, org, course, "failed1", captions={"status": "failed"})
+    await _add_caption_activity(db, org, course, "nocaps")
+    db.expunge_all()
+    loaded: list[str] = []
+
+    def _on_load(target, context):
+        loaded.append(target.activity_uuid)
+
+    pushed = []
+
+    class _R:
+        def rpush(self, k, v):
+            pushed.append(v)
+
+    monkeypatch.setattr(cj, "get_redis_client", lambda: _R())
+    event.listen(Activity, "load", _on_load)
+    try:
+        n = await cj._requeue_stale_processing(stale_after=1200)
+    finally:
+        event.remove(Activity, "load", _on_load)
+    assert sorted(loaded) == ["proc_nots", "proc_old"]
+    assert n == 2 and sorted(pushed) == ["proc_nots", "proc_old"]
+
+
 async def test_requeue_stale_no_redis(monkeypatch):
     monkeypatch.setattr(cj, "get_redis_client", lambda: None)
     assert await cj._requeue_stale_processing() == 0
@@ -451,3 +484,48 @@ def test_valid_targets_skips_malformed_and_duplicate_entries():
     assert cj._valid_targets(languages) == [
         {"code": "fr", "name": "French"}, {"code": "de"},
     ]
+
+
+@pytest.fixture(autouse=True)
+def _ai_credit_store(ai_credit_spy):
+    """Fake credit store + usage ledger for metered AI charges (conftest)."""
+    yield ai_credit_spy
+
+
+async def test_generate_captions_translates_languages_concurrently(monkeypatch, db, org, course, chapter, activity):
+    """Target languages are translated a few at a time, and every language's
+    status still ends up recorded (status writes are serialised)."""
+    import asyncio
+
+    _bind_session(monkeypatch, db)
+    _mock_engine(monkeypatch)
+    state = {"running": 0, "peak": 0}
+
+    async def _slow_trans(vtt, label, model):
+        state["running"] += 1
+        state["peak"] = max(state["peak"], state["running"])
+        await asyncio.sleep(0.01)
+        state["running"] -= 1
+        if label == "German":
+            raise RuntimeError("translation failed")
+        return "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHola\n"
+
+    monkeypatch.setattr(cj.cap, "translate_vtt", _slow_trans)
+    langs = [
+        {"code": c, "label": label, "status": "queued"}
+        for c, label in (("fr", "French"), ("es", "Spanish"), ("de", "German"), ("it", "Italian"), ("pt", "Portuguese"))
+    ]
+    await _add_caption_activity(
+        db, org, course, "capPar", captions={"enabled": True, "source_language": "auto", "languages": langs},
+    )
+    assert await cj.generate_activity_captions("capPar") is True
+    assert state["peak"] == cj.TRANSLATE_CONCURRENCY
+
+    from sqlmodel import select
+    from src.db.courses.activities import Activity
+
+    db.expire_all()
+    row = (await db.execute(select(Activity).where(Activity.activity_uuid == "capPar"))).scalars().one()
+    statuses = {x["code"]: x["status"] for x in row.extra_metadata["captions"]["languages"]}
+    assert statuses == {"fr": "ready", "es": "ready", "de": "failed", "it": "ready", "pt": "ready"}
+    assert row.extra_metadata["captions"]["status"] == "partial"

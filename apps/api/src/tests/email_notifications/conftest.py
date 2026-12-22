@@ -21,7 +21,8 @@ from src.db.email_notifications import (  # noqa: F401  (registers the tables)
 from src.db.roles import Role, RoleTypeEnum
 from src.db.user_organizations import UserOrganization
 from src.db.users import PublicUser, User
-from src.services.email_notifications import delivery, emails
+from src.services.email import pipeline
+from src.services.email_notifications import delivery
 
 BASE = "https://learn.example.com"
 NOW = datetime(2026, 11, 16, 12, 0, 0)
@@ -54,7 +55,7 @@ class Outbox:
 @pytest.fixture
 def outbox(monkeypatch):
     box = Outbox()
-    monkeypatch.setattr(emails, "_send_notification_email", box)
+    monkeypatch.setattr(pipeline, "deliver_message", box)
 
     async def base_url(slug, db=None, org_id=None):
         return BASE

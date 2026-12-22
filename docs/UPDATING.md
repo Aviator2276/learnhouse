@@ -10,7 +10,7 @@ GitHub does almost everything on its own:
 
 | When | What runs | Result |
 | --- | --- | --- |
-| Daily, 05:23 UTC | **Upstream sync** | A new LearnHouse release is merged into the fork through a pull request that merges itself once every test passes. |
+| Tuesdays, 05:23 UTC | **Upstream sync** | A new LearnHouse release is merged into the fork through a pull request that merges itself once every test passes. |
 | Every merge to `main` | **Publish image** | A new image, `ghcr.io/aviator2276/learnhouse:latest`, is built, scanned, signed and published. |
 | Mondays, 03:41 UTC | **Publish image** | The image is rebuilt from scratch so operating system security fixes (Alpine, nginx, Python) ship even without a LearnHouse release. |
 | Wednesdays, 04:11 UTC | **CI** | Every test again, including sign-in against the newest Authentik release. |
@@ -104,7 +104,7 @@ while the database is running: a copy taken mid-write can be unusable.
 
 | Workflow | Run it when | Takes |
 | --- | --- | --- |
-| **Upstream sync** | LearnHouse announced a release and you don't want to wait for the daily check. With nothing new it just logs "Already on LearnHouse X.Y.Z". | 1 minute (plus about 12 minutes of CI on the pull request it opens) |
+| **Upstream sync** | LearnHouse announced a release and you don't want to wait for the weekly check. With nothing new it just logs "Already on LearnHouse X.Y.Z". | 1 minute (plus about 12 minutes of CI on the pull request it opens) |
 | **Publish image** | You want security fixes now instead of Monday, or a security issue says a fix is available. A manual run rebuilds everything from scratch. | 5 to 8 minutes |
 | **CI** | You want to know whether a new Authentik release works before you upgrade your Authentik. | About 12 minutes |
 

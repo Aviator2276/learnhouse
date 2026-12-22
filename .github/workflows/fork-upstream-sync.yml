@@ -1,4 +1,4 @@
-# Daily: when LearnHouse publishes a new stable release, merge it into a
+# Weekly: when LearnHouse publishes a new stable release, merge it into a
 # branch, open a PR and turn on auto-merge. The PR's own CI (fork-ci.yml) is
 # the gate: the branch ruleset on main only lets it merge when "required" is
 # green, and the merge then publishes a new image (fork-publish.yml).
@@ -13,7 +13,7 @@ name: Upstream sync
 
 on:
   schedule:
-    - cron: "23 5 * * *" # daily 05:23 UTC
+    - cron: "23 5 * * 2" # Tuesdays 05:23 UTC
   workflow_dispatch:
     inputs:
       tag:

@@ -5,7 +5,7 @@ This page covers the one-time setup and how the pipeline works.
 
 ```
 LearnHouse releases X.Y.Z
-        │  (daily check, 05:23 UTC)
+        │  (weekly check, Tuesdays 05:23 UTC)
         ▼
 fork-upstream-sync.yml ── merge conflict? ──► issue "Upstream sync needs attention"
         │ merges tag into upstream-sync/X.Y.Z, opens PR, enables auto-merge
@@ -75,7 +75,7 @@ default branch (`dev`, their unreleased work); this fork tracks stable
 releases on **`main`** instead.
 
 0. **Settings → General → Default branch** → switch to **`main`**. Scheduled
-   workflows (daily sync, weekly rebuild, CodeQL) only run from the default
+   workflows (weekly sync, weekly rebuild, CodeQL) only run from the default
    branch, and PRs must target `main`. Never merge into `dev`: it contains
    unreleased upstream code. You may delete `dev`.
 

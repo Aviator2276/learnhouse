@@ -5,7 +5,8 @@ import { useTranslation } from 'react-i18next'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
 import { DeviceMobile, EnvelopeSimple, Bell } from '@phosphor-icons/react'
-import { Panel, SegmentedControl, Skeleton } from '@/design'
+import { Panel, SegmentedControl, Skeleton, SubTabs, SubTabPanel, useSubTab } from '@/design'
+import EmailPreferences from '@components/EmailNotifications/EmailPreferences'
 import { Switch } from '@components/ui/switch'
 import useAdminStatus from '@components/Hooks/useAdminStatus'
 import {
@@ -99,8 +100,38 @@ function CategoryMatrix({
   )
 }
 
-/** Account → Notifications: per category × channel switches, the email digest, push on/off. */
+const SECTIONS = ['inbox', 'email'] as const
+
 export default function NotificationSettings() {
+  const { t } = useTranslation()
+  const { orgId, userId, token, orgslug, isMember } = useNotificationSession()
+  const [section, setSection] = useSubTab('inbox', SECTIONS, { rememberAs: false })
+  const member = isMember && !!orgId && !!userId && !!token
+
+  return (
+    <SubTabs
+      ariaLabel={t('notifications.title')}
+      idPrefix="account-notifications"
+      value={member ? section : 'inbox'}
+      onChange={setSection}
+      items={[
+        { key: 'inbox', label: t('email_notifications.inbox', { defaultValue: 'Inbox & delivery' }), icon: <Bell size={15} /> },
+        { key: 'email', label: t('email_notifications.alerts', { defaultValue: 'Email alerts' }), icon: <EnvelopeSimple size={15} />, hidden: !member },
+      ]}
+    >
+      <SubTabPanel tab="inbox">
+        <InboxPreferences />
+      </SubTabPanel>
+      {member && (
+        <SubTabPanel tab="email">
+          <EmailPreferences key={`${orgId}:${userId}`} orgId={orgId} userId={userId} token={token} orgslug={orgslug} />
+        </SubTabPanel>
+      )}
+    </SubTabs>
+  )
+}
+
+function InboxPreferences() {
   const { t } = useTranslation()
   const { token } = useNotificationSession()
   const { isAdmin } = useAdminStatus()

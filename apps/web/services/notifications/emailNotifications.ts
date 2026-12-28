@@ -128,9 +128,4 @@ export const saveOrgSettings = (orgId: number, input: OrgSettingsInput, token?: 
 export const sendTestEmail = (orgId: number, kind: TestKind, token?: string) =>
   call<{ sent_to: string }>(`/org/${orgId}/test`, 'POST', token, { kind })
 
-/** The browser event that opens the settings dialog from anywhere. */
-export const OPEN_EMAIL_NOTIFICATIONS_EVENT = 'lh:open-email-notifications'
-
-export function openEmailNotifications(): void {
-  if (typeof window !== 'undefined') window.dispatchEvent(new Event(OPEN_EMAIL_NOTIFICATIONS_EVENT))
-}
+export const EMAIL_PREFERENCES_PATH = '/account/notifications?section=email'

@@ -13,13 +13,13 @@ export function useNotificationSession() {
   // The API answers 403 for an org the user doesn't belong to (a visitor on
   // another school's site; backoffice staff pass). Use the all-orgs scope there.
   const roles: any[] = Array.isArray(session?.data?.roles) ? session.data.roles : []
-  const isMember =
-    currentOrgId !== undefined &&
-    (session?.data?.user?.is_backoffice_staff === true || roles.some((r: any) => r?.org?.id === currentOrgId))
+  const isMember = currentOrgId !== undefined && roles.some((r: any) => r?.org?.id === currentOrgId)
+  const canReadInbox = isMember || session?.data?.user?.is_backoffice_staff === true
   return {
     token: (session?.data?.tokens?.access_token as string | undefined) || null,
     userId: (session?.data?.user?.id as number | undefined) ?? null,
-    orgId: isMember ? currentOrgId : undefined,
+    orgId: canReadInbox ? currentOrgId : undefined,
+    isMember,
     orgslug: (org?.slug as string | undefined) || (params?.orgslug as string | undefined) || '',
     signedIn: session?.status === 'authenticated' || Boolean(session?.data?.user?.id),
   }

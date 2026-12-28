@@ -19,7 +19,6 @@ const SiteCommandPalette = dynamic(() => import('@components/Objects/Search/Site
 const ShortcutHelp = dynamic(() => import('@components/Objects/Shortcuts/ShortcutHelp'), { ssr: false })
 const LiveNowBanner = dynamic(() => import('@ee/components/LiveSessions/LiveNowBanner'), { ssr: false })
 const LiveClassesBanner = dynamic(() => import('@components/LiveClasses/LiveClassesBanner'), { ssr: false })
-import EmailNotificationsHost from '@components/EmailNotifications/EmailNotificationsHost'
 const CompanySpaceBar = dynamic(() => import('@ee/components/Companies/CompanySpaceBar'), { ssr: false })
 // The chat dock brings the whole messaging UI (threads, markdown, code
 // highlighting, charts) and only floats over the page, so it loads once the
@@ -133,8 +132,6 @@ function LayoutContent({ children, orgslug }: { children: ReactNode; orgslug: st
       <PageViewTracker />
       {!chromeless && <OrgJoinBanner />}
       {!chromeless && <OrgMenu orgslug={orgslug} />}
-      {/* Listen as soon as the menu is usable. The host loads the dialog on demand. */}
-      {!chromeless && <EmailNotificationsHost />}
       {/* A company's part of the academy: its bar, under the menu (EE). */}
       {!chromeless && <CompanySpaceBar orgslug={orgslug} />}
       {/* Org-wide 2FA policy: renders nothing unless this user is non-compliant. */}

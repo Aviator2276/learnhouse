@@ -1,9 +1,15 @@
 'use client'
-// Fork: pieces shared by the email notification dialog and the organization
-// settings page. Same look as the Messages settings dialog.
+// Shared by account preferences and organization settings.
 import React from 'react'
 import { useTranslation } from 'react-i18next'
-import type { Level } from '@services/notifications/emailNotifications'
+import type { TFunction } from 'i18next'
+import type { Level, ReminderDays } from '@services/notifications/emailNotifications'
+
+export function reminderLabel(days: ReminderDays, t: TFunction): string {
+  if (days === 7) return t('email_notifications.week_before', { defaultValue: '1 week before' })
+  if (days === 1) return t('email_notifications.day_before', { defaultValue: '1 day before' })
+  return t('email_notifications.days_before', { defaultValue: '{{count}} days before', count: days })
+}
 
 export function Row({ title, hint, children }: { title: string; hint?: string; children: React.ReactNode }) {
   return (
@@ -14,18 +20,6 @@ export function Row({ title, hint, children }: { title: string; hint?: string; c
       </div>
       <div className="flex-shrink-0">{children}</div>
     </div>
-  )
-}
-
-export function Section({ icon, title, children }: { icon: React.ReactNode; title: string; children: React.ReactNode }) {
-  return (
-    <section className="py-4 border-t border-gray-100 first:border-t-0 first:pt-0">
-      <h3 className="flex items-center gap-2 text-sm font-semibold text-gray-900 mb-1 [&>svg]:text-gray-400">
-        {icon}
-        {title}
-      </h3>
-      {children}
-    </section>
   )
 }
 

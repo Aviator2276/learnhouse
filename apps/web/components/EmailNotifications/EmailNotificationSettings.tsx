@@ -23,8 +23,7 @@ import {
   type ReminderDays,
   type TestKind,
 } from '@services/notifications/emailNotifications'
-import { reminderLabel } from './EmailNotificationsDialog'
-import { Row, Segmented, hourLabel, useLevelText, weekdayName } from './shared'
+import { Row, Segmented, hourLabel, reminderLabel, useLevelText, weekdayName } from './shared'
 
 const SELECT = 'rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-sm text-gray-800 max-w-[11rem] sm:max-w-none'
 const CARD = 'rounded-xl bg-white nice-shadow px-5 py-4'
@@ -128,7 +127,7 @@ export default function EmailNotificationSettings() {
         <h1 className="text-3xl font-bold mt-4">{title}</h1>
         <p className="text-sm text-gray-500 mt-1 max-w-2xl">
           {t('email_notifications.admin.description', {
-            defaultValue: 'What members are emailed about communities and assignments. Each member can change their own choices from the profile menu.',
+            defaultValue: 'Members can choose their community and assignment emails in User Settings → Notifications → Email alerts.',
           })}
         </p>
       </div>

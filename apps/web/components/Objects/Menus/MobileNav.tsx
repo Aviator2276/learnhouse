@@ -15,7 +15,6 @@ import {
   CalendarDots,
   ChatsCircle,
   User,
-  EnvelopeSimple,
   ShoppingBag,
   Globe,
   Moon,
@@ -27,7 +26,6 @@ import {
   SquaresFour,
   UsersThree,
 } from '@phosphor-icons/react'
-import { openEmailNotifications } from '@services/notifications/emailNotifications' // Fork: email notifications
 import { Dialog, DialogContent, DialogTitle } from '@components/ui/dialog'
 import UserAvatar from '@components/Objects/UserAvatar'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
@@ -349,15 +347,6 @@ function MobileMoreSheet({
               {menuGroups.any && <SheetRow href={getUriWithOrg(orgslug, '/groups')} Icon={UsersThree} label={t('groups.menu.title')} />}
               <SheetRow href={getUriWithOrg(orgslug, '/account/purchases')} Icon={ShoppingBag} label={t('account.purchases')} />
               <SheetRow href={getUriWithOrg(orgslug, '/account/general')} Icon={User} label={t('user.user_settings')} />
-              {/* Fork: email notifications for communities and assignments */}
-              <SheetRow
-                onClick={() => {
-                  onOpenChange(false)
-                  openEmailNotifications()
-                }}
-                Icon={EnvelopeSimple}
-                label={t('email_notifications.title', { defaultValue: 'Email notifications' })}
-              />
             </SheetGroup>
           )}
 

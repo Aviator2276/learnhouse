@@ -14,7 +14,7 @@ and adds **Authentik (OpenID Connect) sign-in**, **live classes on plugNmeet** a
   live-now banner, roles decided by LearnHouse, signed attendance webhooks.
 - Email notifications: new community posts, mentions and replies by level, a
   weekly digest, new assignments, due date changes and reminders. Members
-  choose what they get from the profile menu.
+  choose what they get in User Settings → Notifications → Email alerts.
 
 | | |
 | --- | --- |

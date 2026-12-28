@@ -1,16 +1,13 @@
 // Fork: email notifications, browser-side client.
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 
 let calls;
 let respond;
-let events;
 beforeEach(() => {
   calls = [];
-  events = [];
   respond = () => jsonResponse(200, {});
   globalThis.window = {
     location: { origin: "https://learn.test" },
-    dispatchEvent: (event) => events.push(event.type),
   };
   globalThis.fetch = async (url, init) => {
     calls.push({ url: String(url), init });
@@ -118,10 +115,14 @@ describe("email notification client", () => {
     expect(down.message).toBe("");
   });
 
-  test("opening the dialog is one browser event", () => {
-    mod.openEmailNotifications();
-    expect(events).toEqual([mod.OPEN_EMAIL_NOTIFICATIONS_EVENT]);
-    delete globalThis.window;
-    expect(() => mod.openEmailNotifications()).not.toThrow();
+  test("old email links open the account tab, including after sign-in", async () => {
+    let session = { user: { id: 1 } };
+    mock.module("@/lib/auth/server", () => ({ getServerSession: async () => session }));
+    mock.module("next/navigation", () => ({ redirect: (url) => { throw new Error(url); } }));
+    const { default: page } = await import("../app/orgs/[orgslug]/(withmenu)/email-notifications/page.tsx");
+    const target = "/account/notifications?section=email";
+    await expect(page()).rejects.toThrow(target);
+    session = null;
+    await expect(page()).rejects.toThrow(`/login?next=${encodeURIComponent(target)}`);
   });
 });

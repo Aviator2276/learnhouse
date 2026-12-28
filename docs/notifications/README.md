@@ -10,8 +10,12 @@ Enterprise features, and it is independent of Authentik and plugNmeet.
 
 ## What members choose
 
-Profile picture → **Email notifications**. On a phone it is in the **More**
-sheet under *You*. Every email also links to it. Changes save right away.
+Profile picture → **User Settings** → **Notifications** → **Email alerts**.
+On a phone, open **More** → **User Settings** first. Existing email links
+open the same tab. Changes save immediately for the current organization.
+
+**Inbox & delivery** controls LearnHouse’s separate digest of unread important
+notifications. Changing that digest does not change community or assignment emails.
 
 ### Communities
 
@@ -50,7 +54,7 @@ Only learners enrolled in the course get these.
 
 ## What admins set
 
-Profile picture → **Email notifications** → **Organization settings**, or
+**User Settings** → **Notifications** → **Email alerts** → **Organization settings**, or
 `/dash/email-notifications`. Organization admins and maintainers only.
 
 - Turn all notification emails of the organization on or off.
